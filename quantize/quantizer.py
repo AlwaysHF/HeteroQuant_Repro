@@ -17,8 +17,6 @@ def round_ste(x: torch.Tensor):
     return (x.round() - x).detach() + x
 
 
-seqlen = 4096
-# seqlen = 2048 # seq_length
 
 post_attn = True
 
@@ -43,21 +41,20 @@ def _normalize_weight_channel_group_size(group_size):
     return group_size
 
 
-# mlp.gate, v.shape: torch.Size([12800, 5120]) => torch.Size([16, 800, 5120])
 def cali_kld_top_batch(ori_logits, logits, top_k):
-    logits = logits.reshape(-1, seqlen, logits.shape[-1]).to(torch.float32)
-    ori_logits = ori_logits.reshape(-1, seqlen, ori_logits.shape[-1]).to(torch.float32).to(logits.device)
+    logits = logits.reshape(-1, logits.shape[-1]).to(torch.float32)
+    ori_logits = ori_logits.reshape(-1, ori_logits.shape[-1]).to(torch.float32).to(logits.device)
     top_ori_logits, indices = ori_logits.topk(top_k, dim=-1, sorted=False)
 
     if post_attn:
-        can = F.log_softmax(logits,dim=-1).gather(-1,indices).flatten(0,-2)
-        ref = F.softmax(ori_logits,dim=-1).gather(-1,indices).flatten(0,-2)
+        can = F.log_softmax(logits,dim=-1).gather(-1,indices)
+        ref = F.softmax(ori_logits,dim=-1).gather(-1,indices)
         loss = F.kl_div(can,ref,reduction="batchmean")
     else:
         top_logits = logits.gather(-1, indices)
         loss = F.kl_div(
-            F.log_softmax(top_logits, dim=-1).flatten(0, -2),
-            F.softmax(top_ori_logits, dim=-1).flatten(0, -2),
+            F.log_softmax(top_logits, dim=-1),
+            F.softmax(top_ori_logits, dim=-1),
             reduction="batchmean",
         )
     return loss
@@ -505,7 +502,7 @@ class UniformAffineQuantizer(nn.Module):
         return weight
 
     def init_duquant(self, x: torch.Tensor):
-        if self.quant_method is None:
+        if self.rotate is False or self.quant_method is None:
             return x
         if self.rotate is None:
             x_shape = x.shape   # (n_tokens, hidden_dim) / (out_features, in_features)
@@ -611,6 +608,29 @@ class UniformAffineQuantizer(nn.Module):
         else:
             return (pred - tgt).abs().pow(p).mean()
 
+    def _weight_search_qparams(self, xmin, xmax):
+        if self.symmetric:
+            abs_max = torch.max(xmax.abs(), xmin.abs())
+            scale = (abs_max / self.qmax).clamp(min=CLIPMIN, max=CLIPMAX)
+            return scale, torch.zeros_like(scale)
+        scale = ((xmax - xmin) / self.qmax).clamp(min=CLIPMIN, max=CLIPMAX)
+        zero = (-xmin / scale).clamp(min=-CLIPMAX, max=CLIPMAX).round().clamp(self.qmin, self.qmax)
+        return scale, zero
+
+    def quantize_minmax(self, x):
+        """Stateless proxy for non-rotated MSE weights and per-token activations."""
+        if self.n_bits >= 16 or not self.enable or x.numel() == 0:
+            return x
+        if self.is_weight:
+            grouped, meta = self._reshape_for_quant(x)
+            dims = self._quant_reduce_dims(meta)
+            scale, zero = self._weight_search_qparams(
+                grouped.amin(dims, keepdim=True), grouped.amax(dims, keepdim=True)
+            )
+        else:
+            scale, zero = self._per_token_qparams(x)
+        return self.fake_quant(x, scale, zero)
+
     def per_token_dynamic_calibration_V2(self, x, act=None, loss_type="per_channel_kl_top0"):
         act = act.view(-1, act.shape[-1]) # seq_len, hid_dim
         x_origin = x
@@ -633,16 +653,7 @@ class UniformAffineQuantizer(nn.Module):
             xmax = temp_ratio*xmax_ori
             xmin = temp_ratio*xmin_ori
 
-            if self.symmetric:
-                abs_max = torch.max(xmax.abs(),xmin.abs())
-                scale = abs_max / self.qmax
-                scale = scale.clamp(min=CLIPMIN, max=CLIPMAX)
-                round_zero_point = torch.zeros_like(scale)
-            else:
-                scale = (xmax - xmin) / self.qmax
-                scale = scale.clamp(min=CLIPMIN, max=CLIPMAX)
-                zero_point = -(xmin) / (scale)
-                round_zero_point = zero_point.clamp(min=-CLIPMAX, max=CLIPMAX).round().clamp(self.qmin, self.qmax)
+            scale, round_zero_point = self._weight_search_qparams(xmin, xmax)
 
             x_q = (x/scale.to(x.device)).round().add(round_zero_point.to(x.device)).clamp(self.qmin, self.qmax).sub(round_zero_point.to(x.device)).mul(scale.to(x.device))
             x_q_origin = self._restore_from_quant_view(x_q, meta)
@@ -671,7 +682,7 @@ class UniformAffineQuantizer(nn.Module):
                 elif "kl_top100" in loss_type:
                     ratio = 1.0
             
-                num_experts = x.shape[0]
+                num_experts = x_origin.shape[0]
                 if self.router_top_k is not None:
                     base_top_k = int(self.router_top_k)
                 elif num_experts == 64:
@@ -692,18 +703,7 @@ class UniformAffineQuantizer(nn.Module):
         
         xmax = ratio_list*xmax_ori
         xmin = ratio_list*xmin_ori
-        if self.symmetric:
-            abs_max = torch.max(xmax.abs(),xmin.abs())
-            scale = abs_max / self.qmax
-            scale = scale.clamp(min=CLIPMIN, max=CLIPMAX)
-            round_zero_point = torch.zeros_like(scale)
-        else:
-            scale = (xmax - xmin) / self.qmax
-            scale = scale.clamp(min=CLIPMIN, max=CLIPMAX)
-            zero_point = -(xmin) / (scale)
-            round_zero_point = zero_point.clamp(min=-CLIPMAX, max=CLIPMAX).round().clamp(self.qmin, self.qmax)
-        self.scales = scale
-        self.zeros = round_zero_point
+        self.scales, self.zeros = self._weight_search_qparams(xmin, xmax)
 
 
 
@@ -752,7 +752,7 @@ class UniformAffineQuantizer(nn.Module):
         self._update_static_per_tensor_bounds(x)
         self.per_tensor_dynamic_calibration(x)
 
-    def per_token_dynamic_calibration(self, x):
+    def _per_token_qparams(self, x):
         x, meta = self._reshape_for_quant(x)
         reduce_shape = self._quant_reduce_dims(meta)
         xmin = x.amin(reduce_shape, keepdim=True).to(x.device)
@@ -764,7 +764,10 @@ class UniformAffineQuantizer(nn.Module):
             xmax = self.lac*xmax
             xmin = self.lac*xmin
 
-        self.scales, self.zeros = self._calculate_qparams_from_minmax(xmin, xmax)
+        return self._calculate_qparams_from_minmax(xmin, xmax)
+
+    def per_token_dynamic_calibration(self, x):
+        self.scales, self.zeros = self._per_token_qparams(x)
         
         
     def register_duquant_params(self, scale_zp = True):
@@ -789,7 +792,7 @@ class UniformAffineQuantizer(nn.Module):
 
 
     def copy_duquant_params(self, quantizer_ref):
-        if quantizer_ref.rotate is True:
+        if self.rotate is True and quantizer_ref.rotate is True:
             assert quantizer_ref.init_duquant_params == True
             self.R = quantizer_ref.R.clone().detach()
             try:

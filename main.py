@@ -5,8 +5,8 @@
 import os
 import sys
 import random
-import hashlib
 import json
+import hashlib
 import re
 import gc
 import numpy as np
@@ -25,164 +25,124 @@ def _configure_torch_threads_from_env():
         torch.set_num_interop_threads(int(interop_threads))
 
 
-_configure_torch_threads_from_env()
-
 from models.LMClass import LMClass
 import time
-from datautils import get_loaders
+from datautils import data_cache_path, dataset_cache_source, get_loaders, save_data_cache
 from pprint import pprint
 import torch.nn as nn
 from quantize.duquant import duquant
+from quantize.down_ose import apply_down_migration, down_ose_summary, select_down_ose_indices
+from quantize.int_linear import QuantLinear
+from quantize.ose_activation import fc1_index_diagnostics, summarize_fc1_activation
 from tqdm import tqdm
 import utils
 from pathlib import Path
+from collections import Counter, defaultdict
 from categories import subcategories, categories
 from utils import *
 
 from quantize.smooth import build_moe_fc1_smooth_scales, smooth_lm
 from quantize.moe_outlier_score import (
     MOE_OUTLIER_SCORE_CHOICES,
-    moe_outlier_score_can_prepare_without_smooth,
-    moe_outlier_score_requires_smooth,
     normalize_moe_outlier_score,
     prepare_moe_outlier_scores,
 )
 import logging
-torch.backends.cudnn.benchmark = True
 
 
-# =============================================================================
-# Smooth-stat cache helpers
-# =============================================================================
-
-
-# 功能: 将模型名/路径片段转换成适合放进缓存文件名的安全字符串。
-# 输入: value，任意可转字符串的模型名、路径或标识。
-# 输出: str，替换了路径分隔符、冒号和空格后的文件名片段。
-def _safe_cache_tag(value):
-    return str(value).replace("/", "_").replace("\\", "_").replace(":", "_").replace(" ", "_")
-
-
-# 功能: 根据模型、数据集和统计量名称生成唯一的 Smooth 统计缓存路径。
-# 输入: cache_dir 和 model/model_name/数据集/样本数/序列长度/seed/attention/stat_name 等缓存 key 字段。
-# 输出: str，指向某个 Smooth 统计量 .pt 缓存文件的完整路径。
-def _smooth_stats_cache_path(
-    *,
-    cache_dir,
-    model,
-    model_name,
-    calib_dataset,
-    nsamples,
-    seq_length,
-    seed,
-    attn_implementation,
-    stat_name,
-):
-    key = "|".join(
-        [
-            "smooth_stats_v2",
-            str(model),
-            str(model_name),
-            str(calib_dataset),
-            str(nsamples),
-            str(seq_length),
-            str(seed),
-            str(attn_implementation),
-        ]
-    )
-    digest = hashlib.md5(key.encode("utf-8")).hexdigest()[:16]
-    model_tag = _safe_cache_tag(Path(model).name)
-    filename = (
-        f"smooth_stats_v2_{stat_name}_{model_tag}_{model_name}_"
-        f"{calib_dataset}_{nsamples}_{seq_length}_{seed}_{digest}.pt"
-    )
-    return os.path.join(cache_dir, filename)
-
-
-# 功能: 在计时前后同步 CUDA，避免异步执行导致耗时统计不准。
-# 输入: 无显式参数；内部检查 torch.cuda.is_available()。
-# 输出: 无返回值；有 CUDA 时阻塞等待当前 CUDA 任务完成。
 def _sync_cuda_for_timing():
     if torch.cuda.is_available():
         torch.cuda.synchronize()
 
 
-# 功能: 尝试读取 Smooth 统计缓存，处理禁用/刷新/缺失/损坏 cache 的情况。
-# 输入: 缓存 key 字段、disable_act_stats_cache、refresh_act_stats_cache、logger、stat_name。
-# 输出: (found, value)；found 为 bool，value 为缓存对象或 None。
-def _load_smooth_stat_cache(
-    *,
-    cache_dir,
-    model,
-    model_name,
-    calib_dataset,
-    nsamples,
-    seq_length,
-    seed,
-    attn_implementation,
-    disable_act_stats_cache,
-    refresh_act_stats_cache,
-    logger,
-    stat_name,
-):
-    cache_path = _smooth_stats_cache_path(
-        cache_dir=cache_dir,
-        model=model,
-        model_name=model_name,
-        calib_dataset=calib_dataset,
-        nsamples=nsamples,
-        seq_length=seq_length,
-        seed=seed,
-        attn_implementation=attn_implementation,
-        stat_name=stat_name,
+def add_smoothing_args(parser):
+    parser.add_argument("--smooth", action="store_true", help="enable legacy smoothing defaults")
+    parser.add_argument("--attention_smooth", choices=("on", "off"))
+    parser.add_argument("--fc1_scale_merge", default="act_mean", choices=("act_mean", "act_p99", "max"))
+    parser.add_argument("--moe_fc1_mode", choices=("none", "act_mean", "act_p99", "max", "smoothquant"))
+    parser.add_argument("--moe_down_smooth_mode", choices=("none", "duquant", "otsu"))
+    parser.add_argument("--moe_weight_channel_group_size", type=int, help="output grouping for routed experts")
+    parser.add_argument("--shared_expert_weight_channel_group_size", type=int, help="output grouping for Qwen shared expert")
+
+
+def resolve_smoothing_args(args):
+    args.attention_smooth = args.smooth if args.attention_smooth is None else args.attention_smooth == "on"
+    args.moe_fc1_mode = args.moe_fc1_mode or (args.fc1_scale_merge if args.smooth else "none")
+    args.moe_down_smooth_mode = args.moe_down_smooth_mode or ("duquant" if args.smooth else "none")
+    args.smooth = args.attention_smooth or args.moe_fc1_mode != "none" or args.moe_down_smooth_mode != "none"
+    args.moe_outlier_score = normalize_moe_outlier_score(args.moe_outlier_score)
+    args.moe_outlier_scale_mode = (
+        ("act_p99" if args.moe_fc1_mode == "none" else args.moe_fc1_mode)
+        if args.moe_outlier_topk > 0 and args.moe_outlier_score == "smooth_scale" else None
     )
-    if disable_act_stats_cache or refresh_act_stats_cache or not os.path.exists(cache_path):
-        return False, None
-    try:
-        logger.info(f"load {stat_name} from {cache_path}")
-        return True, torch.load(cache_path, map_location="cpu")
-    except Exception as exc:
-        logger.warning(f"failed to load {stat_name} cache {cache_path}: {exc}; recomputing")
-        return False, None
+    for name in ("moe_weight_channel_group_size", "shared_expert_weight_channel_group_size"):
+        group = getattr(args, name)
+        if group is None:
+            setattr(args, name, args.weight_channel_group_size)
+        elif group < -1 or group == 0:
+            raise ValueError(f"--{name} must be positive or -1")
 
 
-# 功能: 将 Smooth 统计量安全写入缓存文件，先写临时文件再原子替换。
-# 输入: 缓存 key 字段、disable_act_stats_cache、logger、stat_name、value。
-# 输出: 无返回值；副作用是按需创建目录并保存 .pt cache。
-def _save_smooth_stat_cache(
-    *,
-    cache_dir,
-    model,
-    model_name,
-    calib_dataset,
-    nsamples,
-    seq_length,
-    seed,
-    attn_implementation,
-    disable_act_stats_cache,
-    logger,
-    stat_name,
-    value,
-):
-    if disable_act_stats_cache:
+def resolve_rotation_args(args):
+    enabled = not args.disable_all_rotation
+    args.attention_rotation = enabled and not args.disable_attention_rotation
+    args.moe_gate_up_rotation = enabled and not args.disable_moe_gate_up_duquant_rotation
+    args.moe_down_rotation = enabled and not args.disable_moe_down_rotation
+    args.router_rotation = enabled
+
+
+def validate_down_ose_args(args):
+    if args.down_ose_topk < 0:
+        raise ValueError("--down_ose_topk must be non-negative")
+    if not args.down_ose_topk:
+        if (args.down_ose_migration != "none" or args.down_ose_score != "act_p99"
+                or args.down_ose_scaling != "none"):
+            raise ValueError("Down OSE migration, QError and Scaling require --down_ose_topk > 0")
         return
-    cache_path = _smooth_stats_cache_path(
-        cache_dir=cache_dir,
-        model=model,
-        model_name=model_name,
-        calib_dataset=calib_dataset,
-        nsamples=nsamples,
-        seq_length=seq_length,
-        seed=seed,
-        attn_implementation=attn_implementation,
-        stat_name=stat_name,
-    )
-    Path(cache_dir).mkdir(parents=True, exist_ok=True)
-    tmp_path = f"{cache_path}.tmp.{os.getpid()}"
-    torch.save(value, tmp_path)
-    os.replace(tmp_path, cache_path)
-    logger.info(f"save {stat_name} to {cache_path}")
+    model_name = args.model_name or Path(args.model).name
+    if "qwen" not in model_name.lower():
+        raise ValueError("Down OSE currently supports Qwen2MoE")
+    if args.moe_down_rotation or args.moe_down_smooth_mode == "duquant":
+        raise ValueError("Down OSE requires --disable_moe_down_rotation and Down smoothing none or otsu")
+    if args.moe_quant_plan or args.fast_moe_down_calibration:
+        raise ValueError("Down OSE requires uniform precision and routed expert calibration")
+    if (args.wbits, args.abits, args.w_dynamic_method, args.a_dynamic_method) != (
+        4, 8, "per_channel_tensor", "per_token",
+    ) or args.scale_search_steps <= 0:
+        raise ValueError("Down OSE requires W4A8 with per_channel_tensor MSE search and per_token activation")
+    if args.down_ose_migration != "none" and not (0 < args.down_ose_beta < float("inf")):
+        raise ValueError("--down_ose_beta must be finite and positive")
+    if (args.down_ose_score == "qerror" or args.down_ose_scaling == "search") and args.down_ose_migration != "none":
+        raise ValueError("Down OSE QError and Scaling require --down_ose_migration none")
+    if args.down_ose_scaling == "search":
+        if args.down_ose_score != "act_p99" or args.moe_gate_up_rotation:
+            raise ValueError("Down OSE Scaling requires fixed act_p99 indices and Gate/Up rotation disabled")
+        if args.down_ose_scaling_tokens <= 0:
+            raise ValueError("--down_ose_scaling_tokens must be positive")
 
+
+def validate_gate_up_ose_args(args):
+    shared_qerror = args.moe_outlier_score == "shared_qerror"
+    if args.fc1_act_mode != "legacy":
+        if not shared_qerror or not args.moe_outlier_isolate_activation:
+            raise ValueError("Shared FC1 activation requires Shared QError and Gate/Up activation isolation")
+        if (args.fc1_act_bits or args.abits) not in (4, 8) or (args.act_group_size or 0) > 0:
+            raise ValueError("Shared FC1 activation requires A4 or A8 with ungrouped activations")
+        if args.fast_moe_down_calibration or args.down_ose_scaling != "none":
+            raise ValueError("Shared FC1 activation requires routed calibration with Down OSE Scaling disabled")
+    elif args.fc1_act_bits is not None:
+        raise ValueError("--fc1_act_bits requires a non-legacy --fc1_act_mode")
+    if not (args.moe_outlier_isolate_activation or shared_qerror):
+        return
+    model_name = args.model_name or Path(args.model).name
+    if "qwen" not in model_name.lower() or args.moe_outlier_topk <= 0 or args.moe_gate_up_rotation:
+        raise ValueError("Gate/Up activation isolation and shared QError require Qwen OSE with Gate/Up rotation disabled")
+    if shared_qerror and (
+        args.moe_fc1_mode not in ("none", "act_p99") or args.moe_quant_plan
+        or args.wbits != 4 or args.moe_outlier_quant != "w8a8"
+        or args.w_dynamic_method != "per_channel_tensor" or args.scale_search_steps <= 0
+    ):
+        raise ValueError("Shared QError requires W4 MSE, W8A8 OSE, uniform precision and FC1 none or act_p99")
 
 
 # =============================================================================
@@ -224,8 +184,6 @@ def _parse_quantization_name(quant_name):
             "quantization": lowered,
             "abits": int(legacy.group(1)),
             "wbits": int(legacy.group(2)),
-            "act_group_size": None,
-            "weight_group_size": None,
         }
     w_first = re.fullmatch(r"w(\d+)g(-?\d+)-a(\d+)g(-?\d+)", lowered)
     a_first = re.fullmatch(r"a(\d+)g(-?\d+)-w(\d+)g(-?\d+)", lowered)
@@ -280,32 +238,32 @@ def _load_moe_quant_plan(plan_path):
                 entry.setdefault("quantization", parsed["quantization"])
                 entry.setdefault("abits", parsed["abits"])
                 entry.setdefault("wbits", parsed["wbits"])
-                entry.setdefault("act_group_size", parsed["act_group_size"])
-                entry.setdefault("weight_group_size", parsed["weight_group_size"])
             if "abits" not in entry and "a_bits" in entry:
                 entry["abits"] = entry["a_bits"]
             if "wbits" not in entry and "w_bits" in entry:
                 entry["wbits"] = entry["w_bits"]
-            if "act_group_size" not in entry and "a_group_size" in entry:
-                entry["act_group_size"] = entry["a_group_size"]
-            if "act_group_size" not in entry and "activation_group_size" in entry:
-                entry["act_group_size"] = entry["activation_group_size"]
-            if "weight_group_size" not in entry and "w_group_size" in entry:
-                entry["weight_group_size"] = entry["w_group_size"]
-            if "weight_channel_group_size" not in entry and "w_channel_group_size" in entry:
-                entry["weight_channel_group_size"] = entry["w_channel_group_size"]
-            if "weight_channel_group_size" not in entry and "output_channel_group_size" in entry:
-                entry["weight_channel_group_size"] = entry["output_channel_group_size"]
+            for field, aliases in (
+                ("act_group_size", ("a_group_size", "activation_group_size")),
+                ("weight_group_size", ("w_group_size",)),
+                ("weight_channel_group_size", ("w_channel_group_size", "output_channel_group_size")),
+            ):
+                for alias in aliases:
+                    if alias in entry:
+                        entry.setdefault(field, entry[alias])
+                if parsed is not None and field in parsed:
+                    entry.setdefault(field, parsed[field])
 
         if "abits" not in entry or "wbits" not in entry:
             raise ValueError(f"missing abits/wbits in moe quant plan entry for {module_name}")
         entry["abits"] = int(entry["abits"])
         entry["wbits"] = int(entry["wbits"])
-        entry["act_group_size"] = _normalize_group_size(entry.get("act_group_size"))
-        entry["weight_group_size"] = _normalize_group_size(entry.get("weight_group_size"))
-        entry["weight_channel_group_size"] = _normalize_weight_channel_group_size(
-            entry.get("weight_channel_group_size")
-        )
+        for field, normalize in (
+            ("act_group_size", _normalize_group_size),
+            ("weight_group_size", _normalize_group_size),
+            ("weight_channel_group_size", _normalize_weight_channel_group_size),
+        ):
+            if field in entry:
+                entry[field] = normalize(entry[field])
         if entry["abits"] not in (4, 8, 16):
             raise ValueError(f"unsupported activation bits {entry['abits']} for {module_name}")
         if entry["wbits"] > entry["abits"]:
@@ -319,169 +277,158 @@ def _load_moe_quant_plan(plan_path):
 # =============================================================================
 
 
-def run_smooth_lm_stage(
-    *,
-    lm,  # LMClass 包装对象，内部持有待平滑的模型 lm.model
-    dataloader,  # 校准数据，用于前向收集 activation 统计量
-    logger,  # 日志对象，用于记录统计缓存和耗时
+def needs_smooth_statistics(args):
+    return getattr(args, "down_ose_topk", 0) > 0 or args.smooth or args.moe_outlier_scale_mode is not None or (
+        args.moe_outlier_topk > 0 and args.moe_outlier_score in ("shared_scale", "shared_qerror")
+    )
 
-    # cache identity
-    cache_dir,  # Smooth 统计量缓存目录
-    model_path,  # 模型路径/名称，参与缓存 key 构造
-    model_name,  # 规范化模型结构名，参与缓存 key 构造
-    calib_dataset,  # 校准集名称，参与缓存 key 构造
-    nsamples,  # 校准样本数量，控制统计前向次数
-    seq_length,  # 校准序列长度，参与缓存 key 构造
-    seed,  # 校准数据随机种子，参与缓存 key 构造
-    attn_implementation,  # attention 实现类型，参与缓存 key 构造
-    disable_act_stats_cache,  # 是否禁用 Smooth activation 统计缓存
-    refresh_act_stats_cache,  # 是否强制重新计算并覆盖 Smooth 统计缓存
 
-    # smooth / migration config
-    fc1_scale_merge,  # MoE fc1/gate/up 平滑尺度构造策略；支持 act_mean/act_p99/EAQuant max
-    alpha,  # SmoothQuant 中 activation scale 与 weight scale 的平衡系数
-    otsu_ratio,  # Otsu outlier 判断使用的分位比例
-    otsu_smooth_rate,  # Otsu outlier 通道的平滑强度
-    moe_down_smooth_mode,  # MoE down_proj 平滑模式，duquant 或 otsu
-    act_mean_beta,  # act_mean 策略下对均值归一化 scale 的放大系数
-
-    # OSE score preparation config
-    moe_outlier_score,  # smooth 后、DuQuant 前统一生成 OSE 通道选择分数的方法
-    args,  # argparse.Namespace，提供 topk、量化位宽/group size 等 score 配置
-):
+def run_smooth_lm_stage(*, lm, args, dataloader, logger, move_model=False):
     _sync_cuda_for_timing()
     smooth_start = time.perf_counter()
-    convert_device(lm, model_name)  # 设置分片
+    if move_model:
+        convert_device(lm, args.model_name)
+    fc1_mode = args.moe_fc1_mode
+    down_mode = args.moe_down_smooth_mode
+    down_ose_topk = getattr(args, "down_ose_topk", 0)
+    down_stat = "down_act_p99s"
+    down_moment_stat = "down_act_second_moments"
+    qwen_moment_stat = "qwen_routed_second_moments"
+    raw_ose_stats = {down_stat, down_moment_stat, qwen_moment_stat}
+    qerror = down_ose_topk > 0 and args.down_ose_score == "qerror"
+    scaling = down_ose_topk > 0 and args.down_ose_scaling == "search"
+    shared_qerror = args.moe_outlier_topk > 0 and args.moe_outlier_score == "shared_qerror"
+    moe_stats_mode = "act_p99" if shared_qerror else args.moe_outlier_scale_mode or fc1_mode
+    moe_stat = {"act_mean": "moe_act_means", "act_p99": "moe_act_p99s"}.get(moe_stats_mode)
 
-    if fc1_scale_merge not in ("act_mean", "act_p99", "max"):
-        raise ValueError(
-            "--fc1_scale_merge must be 'act_mean', 'act_p99', or 'max' "
-            "in the current MoE-aware smoothing pipeline."
+    max_suffixes = []
+    if args.attention_smooth:
+        max_suffixes.extend((".q_proj", ".o_proj"))
+    if fc1_mode in ("max", "smoothquant"):
+        max_suffixes.append(".mlp.gate")
+    if fc1_mode == "max" or (args.moe_outlier_topk > 0 and args.moe_outlier_score == "shared_scale"):
+        max_suffixes.append(".up_proj")
+    if down_mode != "none":
+        max_suffixes.append(".down_proj")
+
+    stats = {}
+    missing = set()
+    cache_paths = {}
+    for name, suffixes in (
+        (moe_stat, ()),
+        ("act_scales", tuple(max_suffixes) or None),
+        ("act_per_channel_scales", (".down_proj",) if down_mode == "otsu" else None),
+        (down_stat, () if down_ose_topk > 0 else None),
+        (down_moment_stat, () if qerror else None),
+        (qwen_moment_stat, () if shared_qerror else None),
+    ):
+        if name is None or suffixes is None:
+            continue
+        # Raw OSE statistics have separate keys shared by PC and PT.
+        extra = {"projections": suffixes} if suffixes else {}
+        path = data_cache_path(
+            args.cache_dir, "smooth_stats", args.model, args.calib_dataset, args.seq_length,
+            nsamples=args.nsamples, seed=args.seed, model_name=args.model_name,
+            attn_implementation=args.attn_implementation, stat_name=name, **extra,
         )
+        cache_paths[name] = path
+        refresh = args.refresh_act_stats_cache and (name in raw_ose_stats or not down_ose_topk)
+        if not args.disable_act_stats_cache and not refresh and path.exists():
+            try:
+                stats[name] = torch.load(path, map_location="cpu")
+                logger.info(f"load {name} from {path}")
+                continue
+            except Exception as exc:
+                if name in raw_ose_stats:
+                    raise RuntimeError(f"Cannot read {name} cache {path}; use --refresh_act_stats_cache") from exc
+                logger.warning(f"failed to load {name} cache {path}: {exc}; recomputing")
+        missing.add(name)
 
-    act_samples = {}
-    weight_scores = {}
-    router_logits = {}
+    qwen_stats_seconds = 0.0
+    if missing:
+        stats_start = time.perf_counter()
+        collected = get_smooth_activation_stats(
+            lm.model, dataloader, args.nsamples,
+            collect_moe_act_mean="moe_act_means" in missing,
+            collect_moe_act_p99="moe_act_p99s" in missing,
+            collect_act_scales="act_scales" in missing,
+            collect_act_per_channel_scales="act_per_channel_scales" in missing,
+            act_scale_suffixes=tuple(max_suffixes),
+            channel_scale_suffixes=(".down_proj",),
+            collect_down_act_p99=down_stat in missing,
+            collect_down_act_second_moment=down_moment_stat in missing,
+            collect_qwen_routed_second_moments=qwen_moment_stat in missing,
+        )
+        if qwen_moment_stat in missing:
+            qwen_stats_seconds = time.perf_counter() - stats_start
+        stats.update(collected)
+        if not args.disable_act_stats_cache:
+            for name, value in collected.items():
+                if (down_ose_topk > 0 or name == qwen_moment_stat) and not (
+                    name in raw_ose_stats and args.refresh_act_stats_cache
+                ):
+                    # Concurrent cold runs use the same first complete raw OSE statistics.
+                    published = save_data_cache(value, cache_paths[name], replace=False)
+                    if name in raw_ose_stats and not published:
+                        stats[name] = torch.load(cache_paths[name], map_location="cpu")
+                else:
+                    save_data_cache(value, cache_paths[name])
 
-    smooth_stat_values = {}
-    missing_smooth_stats = []
-    stat_names = ["act_scales", "act_per_channel_scales"]
-    if fc1_scale_merge == "act_mean":
-        stat_names.insert(0, "moe_act_means")
-    elif fc1_scale_merge == "act_p99":
-        stat_names.insert(0, "moe_act_p99s")
+    if down_ose_topk > 0:
+        args.down_ose_indices = select_down_ose_indices(lm.model, stats[down_stat], down_ose_topk)
+        args.down_ose_smooth_scales = {}
+    if qerror:
+        args.down_ose_second_moments = stats[down_moment_stat]
+        args.down_ose_qerror_overlaps = []
+    if scaling:
+        args.down_ose_p99 = stats[down_stat]
 
-    for stat_name in stat_names:
-        found, value = _load_smooth_stat_cache(
-            cache_dir=cache_dir,
-            model=model_path,
-            model_name=model_name,
-            calib_dataset=calib_dataset,
-            nsamples=nsamples,
-            seq_length=seq_length,
-            seed=seed,
-            attn_implementation=attn_implementation,
-            disable_act_stats_cache=disable_act_stats_cache,
-            refresh_act_stats_cache=refresh_act_stats_cache,
+    fc1_scales = (
+        build_moe_fc1_smooth_scales(stats[moe_stat], act_mean_beta=args.act_mean_beta, model=lm.model)
+        if moe_stat else {}
+    )
+    act_scales = stats.get("act_scales", {})
+    if args.smooth:
+        act_samples, weight_scores, router_logits = {}, {}, {}
+        if fc1_mode == "max":
+            act_samples = get_act_samples(lm.model, dataloader, args.nsamples)
+            weight_scores = get_weight_scores(lm.model)
+            router_logits = get_router_logits(lm.model, dataloader, args.nsamples)
+        smooth_lm(
+            lm.model, act_scales, stats.get("act_per_channel_scales", ({}, {})),
+            act_samples, weight_scores, router_logits,
+            attention_smooth=args.attention_smooth, fc1_scale_merge=fc1_mode,
+            moe_down_smooth_mode=down_mode, moe_fc1_smooth_scales=fc1_scales,
+            alpha=args.alpha, otsu_ratio=args.otsu_ratio, otsu_smooth_rate=args.otsu_smooth_rate,
             logger=logger,
-            stat_name=stat_name,
+            qwen_down_scales=args.down_ose_smooth_scales if down_ose_topk and down_mode == "otsu" else None,
         )
-        if found:
-            smooth_stat_values[stat_name] = value
-        else:
-            missing_smooth_stats.append(stat_name)
+        if down_ose_topk and down_mode == "otsu":
+            missing_scales = args.down_ose_indices.keys() - args.down_ose_smooth_scales.keys()
+            if missing_scales:
+                raise ValueError(f"Missing Otsu scale for {sorted(missing_scales)[0]}")
 
-    if missing_smooth_stats:
-        logger.info(
-            "compute smooth activation stats in one forward for missing caches: "
-            + ",".join(missing_smooth_stats)
-        )
-        combined_stats = get_smooth_activation_stats(
-            lm.model,
-            dataloader,
-            nsamples,
-            collect_moe_act_mean="moe_act_means" in missing_smooth_stats,
-            collect_moe_act_p99="moe_act_p99s" in missing_smooth_stats,
-            collect_act_scales="act_scales" in missing_smooth_stats,
-            collect_act_per_channel_scales="act_per_channel_scales" in missing_smooth_stats,
-        )
-        for stat_name in missing_smooth_stats:
-            smooth_stat_values[stat_name] = combined_stats[stat_name]
-            _save_smooth_stat_cache(
-                cache_dir=cache_dir,
-                model=model_path,
-                model_name=model_name,
-                calib_dataset=calib_dataset,
-                nsamples=nsamples,
-                seq_length=seq_length,
-                seed=seed,
-                attn_implementation=attn_implementation,
-                disable_act_stats_cache=disable_act_stats_cache,
-                logger=logger,
-                stat_name=stat_name,
-                value=combined_stats[stat_name],
-            )
-
-    act_scales = smooth_stat_values["act_scales"]
-    act_per_channel_scales = smooth_stat_values["act_per_channel_scales"]
-
-    if fc1_scale_merge == "max":
-        logger.info(
-            "compute EAQuant smooth stats for fc1_scale_merge=max: "
-            "act_samples, weight_scores, router_logits"
-        )
-        act_samples = get_act_samples(lm.model, dataloader, nsamples)
-        weight_scores = get_weight_scores(lm.model)
-        router_logits = get_router_logits(lm.model, dataloader, nsamples)
-        moe_fc1_smooth_scales = {}
+    if shared_qerror:
+        args.moe_qerror_moments = stats[qwen_moment_stat]
+        args.moe_qerror_p99 = stats[moe_stat]
+        args.moe_qerror_fc1_scales = fc1_scales
+        args.moe_qerror_stats_seconds = qwen_stats_seconds
+        args.moe_qerror_stats_cache_hit = qwen_moment_stat not in missing
+        args.moe_qerror_layer_stats = []
+        args.moe_shared_qerror_indices = {}
     else:
-        moe_stat_name = "moe_act_means" if fc1_scale_merge == "act_mean" else "moe_act_p99s"
-        moe_act_stats = smooth_stat_values[moe_stat_name]
-        moe_fc1_smooth_scales = build_moe_fc1_smooth_scales(
-            moe_act_stats,
-            act_mean_beta=act_mean_beta,
-            model=lm.model,
+        args.moe_outlier_scores = prepare_moe_outlier_scores(
+            lm.model, score_method=args.moe_outlier_score, moe_fc1_smooth_scales=fc1_scales,
+            act_scales=act_scales, args=args, model_name=args.model_name, logger=logger,
         )
-        logger.info(
-            f"built moe_fc1_smooth_scales entries: {len(moe_fc1_smooth_scales)} "
-            f"from {moe_stat_name}"
-        )
-
-    smooth_lm(
-        lm.model,
-        act_scales,
-        act_per_channel_scales,
-        act_samples,
-        weight_scores,
-        router_logits,
-        fc1_scale_merge=fc1_scale_merge,
-        alpha=alpha,
-        otsu_ratio=otsu_ratio,
-        otsu_smooth_rate=otsu_smooth_rate,
-        moe_down_smooth_mode=moe_down_smooth_mode,
-        moe_fc1_smooth_scales=moe_fc1_smooth_scales,
-        logger=logger,
-    )
-
-    moe_outlier_scores = prepare_moe_outlier_scores(
-        lm.model,
-        score_method=moe_outlier_score,
-        moe_fc1_smooth_scales=moe_fc1_smooth_scales,
-        act_scales=act_scales,
-        args=args,
-        model_name=model_name,
-        logger=logger,
-    )
-
-    lm.model.cpu()
+    if down_ose_topk > 0 and args.down_ose_migration == "act_p99":
+        apply_down_migration(lm.model, stats[down_stat], args.down_ose_beta)
+    if move_model:
+        lm.model.cpu()
     _sync_cuda_for_timing()
     smooth_seconds = time.perf_counter() - smooth_start
     logger.info(f"[timing] smooth_seconds: {smooth_seconds:.6f}")
-    return {
-        "smooth_seconds": smooth_seconds,
-        "moe_fc1_smooth_scales": moe_fc1_smooth_scales,
-        "moe_outlier_scores": moe_outlier_scores,
-    }
+    return smooth_seconds
 
 
 def run_duquant_stage(*, lm, duquant_args, dataloader, logger):
@@ -499,6 +446,95 @@ def run_duquant_stage(*, lm, duquant_args, dataloader, logger):
     return duquant_seconds
 
 
+def _effective_quantization(model):
+    groups = defaultdict(Counter)
+    for name, module in model.named_modules():
+        if not isinstance(module, QuantLinear):
+            continue
+        projection = "down_proj" if name.endswith(".down_proj.main") else name.rsplit(".", 1)[-1]
+        if ".mlp.experts." in name:
+            category = f"routed_{projection}"
+        elif ".mlp.shared_expert." in name:
+            category = f"shared_expert_{projection}"
+        elif name.endswith(".mlp.gate"):
+            category = "router"
+        elif name.endswith(".mlp.shared_expert_gate"):
+            category = "shared_expert_gate"
+        elif ".self_attn." in name:
+            category = f"attention_{projection}"
+        else:
+            continue
+        weight, act = module.weight_quantizer, module.act_quantizer
+        output_group = weight.weight_channel_group_size or 1
+        effective_output_group = weight._effective_weight_channel_group_size(module.weight) or 1
+        groups[category][(
+            weight.n_bits, act.n_bits if act is not None else 16, output_group,
+            effective_output_group, weight.group_size, act.act_group_size if act is not None else None,
+        )] += 1
+
+    fields = ("wbits", "abits", "weight_channel_group_size", "effective_output_group_size",
+              "weight_group_size", "act_group_size")
+    return {
+        category: [dict(zip(fields, config), count=count) for config, count in counts.items()]
+        for category, counts in sorted(groups.items())
+    }
+
+
+
+def _ose_summary(model, args):
+    layers = []
+    index_hash = hashlib.sha256()
+    for layer_idx, layer in enumerate(model.model.layers):
+        routed = layer.mlp.outlier_expert
+        if routed is None:
+            continue
+        gate, up = routed.gate_indices.cpu(), routed.up_indices.cpu()
+        for branch_indices in (gate, up):
+            index_hash.update(branch_indices.numpy().astype("<u4").tobytes())
+        indices = gate[0]
+        same_gate_up = torch.equal(gate, up)
+        same_experts = torch.equal(gate, indices.expand_as(gate)) and torch.equal(up, up[0].expand_as(up))
+        entry = {"layer": layer_idx, "k": indices.numel(), "same_gate_up": same_gate_up,
+                 "same_routed_experts": same_experts}
+        shared = getattr(layer.mlp, "shared_outlier_expert", None)
+        if shared is not None:
+            shared_gate, shared_up = shared.gate_indices.cpu(), shared.up_indices.cpu()
+            for branch_indices in (shared_gate, shared_up):
+                index_hash.update(branch_indices.numpy().astype("<u4").tobytes())
+            entry["same_shared_expert"] = (
+                torch.equal(shared_gate[0], indices) and torch.equal(shared_up[0], indices)
+            )
+        if same_gate_up and same_experts and entry.get("same_shared_expert", True):
+            entry["shared_indices"] = indices.tolist()
+        layers.append(entry)
+    summary = {
+        "layers_enabled": len(layers), "layers": layers,
+        "activation_isolated": args.moe_outlier_isolate_activation,
+        "score": args.moe_outlier_score, "fc1_migration": args.moe_fc1_mode,
+        "index_hash": index_hash.hexdigest(),
+        "index_hash_format": "sha256_le_uint32_per_layer_routed_gate_up_shared_gate_up",
+    }
+    if args.moe_outlier_score == "shared_qerror":
+        overlap, routed, shared, seconds = zip(*args.moe_qerror_layer_stats)
+        routed_sum, shared_sum = sum(routed), sum(shared)
+        total = routed_sum + shared_sum
+        summary["shared_qerror"] = {
+            "quantizer": "actual",
+            "activation_statistics": "original_float_qwen_router_weight_squared_token_mean",
+            "fc1_moment_adjusted": args.moe_fc1_mode == "act_p99",
+            "raw_p99_overlap_mean": sum(overlap) / len(overlap),
+            "contribution_definition": "signed_sum_over_all_layers_and_channels",
+            "routed_score_sum": routed_sum, "shared_score_sum": shared_sum, "total_score_sum": total,
+            "routed_fraction": routed_sum / total if total else None,
+            "shared_fraction": shared_sum / total if total else None,
+            "statistics_cache_hit": args.moe_qerror_stats_cache_hit,
+            "statistics_pass_seconds": args.moe_qerror_stats_seconds,
+            "score_seconds": sum(seconds),
+        }
+    return summary
+
+
+
 def main():
     import argparse
 
@@ -506,10 +542,16 @@ def main():
     # CLI arguments
     # =============================================================================
 
+    _configure_torch_threads_from_env()
+    torch.backends.cudnn.benchmark = True
     parser = argparse.ArgumentParser()
+    add_smoothing_args(parser)
     parser.add_argument("--model", type=str, help="model name of model path")
     parser.add_argument("--cache_dir", default="./cache", type=str, help="cache dir of dataset, leading to faster debug")
     parser.add_argument("--output_dir", default="./log/", type=str, help="direction of logging file")
+    parser.add_argument("--experiment_method")
+    parser.add_argument("--experiment_implementation")
+    parser.add_argument("--experiment_granularity")
     parser.add_argument("--calib_dataset",type=str,default="wikitext2",
         choices=["wikitext2", "ptb", "c4", "mix","pile"],
         help="Where to extract calibration data from.",
@@ -548,7 +590,6 @@ def main():
     parser.add_argument("--otsu_ratio", type=float, default=0.65)
     parser.add_argument("--otsu_smooth_rate", type=float, default=0.7)
     parser.add_argument("--act_group_size", type=int, default=None)
-    parser.add_argument("--smooth",default=False, action="store_true")
     parser.add_argument("--disable_act_stats_cache", default=False, action="store_true", help="disable smooth activation/statistics cache")
     parser.add_argument("--refresh_act_stats_cache", default=False, action="store_true", help="recompute and overwrite smooth activation/statistics cache")
     parser.add_argument("--symmetric",default=False, action="store_true", help="symmetric quantization")
@@ -557,14 +598,6 @@ def main():
     parser.add_argument("--model_name", type=str, default=None, help="normalized model structure name, e.g. olmoe or qwen2_moe")
 
     parser.add_argument("--seq_length", type=int, default=4096)
-    parser.add_argument(
-        "--fc1_scale_merge",
-        type=str,
-        default="act_mean",
-        choices=["act_mean", "act_p99", "max"],
-        help="MoE gate/up migration scale construction method",
-    )
-    parser.add_argument("--moe_down_smooth_mode", type=str, default="duquant", choices=["duquant", "otsu"], help="MoE down_proj smoothing mode; duquant matches the original DuQuant fc-fc scale")
     parser.add_argument("--act_mean_beta", type=float, default=2.0, help="beta for act_mean MoE fc1 smoothing scale")
     parser.add_argument("--router_w_dynamic_method", type=str, default="per_channel", help="the dynamic_method of the gate layer's weight")
     parser.add_argument("--scale_search_steps", type=int, default=100, help="number of clipping-ratio candidates for weight scale search; 0 disables multi-trial search")
@@ -578,6 +611,15 @@ def main():
     parser.add_argument("--lac", type=float, default=None, help="activation clipping ratio")
     parser.add_argument("--swc", type=float, default=None, help="static weight clipping ratio")
     parser.add_argument("--block_size", type=int, default=128, help="block size for rotation matrices")
+    parser.add_argument("--disable_all_rotation", action="store_true", help="disable all quantization rotations and Hadamard transforms")
+    parser.add_argument("--disable_attention_rotation", action="store_true", help="disable Attention projection rotations and Q/K Hadamard")
+    parser.add_argument("--disable_moe_down_rotation", action="store_true", help="disable routed and shared expert Down rotations")
+    parser.add_argument("--down_ose_topk", type=int, default=0)
+    parser.add_argument("--down_ose_migration", choices=("none", "act_p99"), default="none")
+    parser.add_argument("--down_ose_beta", type=float, default=1.0)
+    parser.add_argument("--down_ose_score", choices=("act_p99", "qerror"), default="act_p99")
+    parser.add_argument("--down_ose_scaling", choices=("none", "search"), default="none")
+    parser.add_argument("--down_ose_scaling_tokens", type=int, default=256)
     parser.add_argument(
         "--disable_moe_gate_up_duquant_rotation",
         default=False,
@@ -590,6 +632,12 @@ def main():
         default=0,
         help="split top-k input channels from each MoE expert gate_proj and up_proj into separate column outlier branches",
     )
+    parser.add_argument("--moe_outlier_isolate_activation", action="store_true",
+                        help="exclude OSE columns from Qwen Gate/Up main activation calibration")
+    parser.add_argument("--fc1_act_mode", choices=("legacy", "per_token", "dynamic_tensor", "static_tensor"),
+                        default="legacy")
+    parser.add_argument("--fc1_act_bits", type=int, choices=(4, 8))
+    parser.add_argument("--fc1_act_calibration", choices=("minmax",), default="minmax")
     parser.add_argument(
         "--moe_outlier_quant",
         type=str,
@@ -601,7 +649,7 @@ def main():
         "--moe_outlier_score",
         type=str,
         default="smooth_scale",
-        choices=MOE_OUTLIER_SCORE_CHOICES,
+        choices=(*MOE_OUTLIER_SCORE_CHOICES, "shared_qerror"),
         help="score used to select MoE gate/up outlier input columns",
     )
     parser.add_argument(
@@ -625,15 +673,30 @@ def main():
         raise ValueError("--router_weight_channel_group_size must be positive, -1, or unset")
     if args.router_weight_channel_group_size is None:
         args.router_weight_channel_group_size = args.weight_channel_group_size
-    args.moe_outlier_score = normalize_moe_outlier_score(args.moe_outlier_score)
-    if moe_outlier_score_requires_smooth(args.moe_outlier_score) and not args.smooth:
-        raise ValueError("--moe_outlier_score smooth_scale/layer_shared_scale/shared_scale requires --smooth")
+    resolve_smoothing_args(args)
+    resolve_rotation_args(args)
+    validate_down_ose_args(args)
+    validate_gate_up_ose_args(args)
     args.moe_outlier_scores = {}
     if args.fast_moe_calib_tokens <= 0:
         raise ValueError("--fast_moe_calib_tokens must be positive")
     args.moe_quant_plan_dict = {}
     if args.moe_quant_plan:
         args.moe_quant_plan_dict = _load_moe_quant_plan(args.moe_quant_plan)
+        if args.experiment_granularity:
+            if not any(".experts." in f".{name}" for name in args.moe_quant_plan_dict):
+                raise ValueError("Experiment precision plan has no routed expert entries")
+            for module_name, entry in args.moe_quant_plan_dict.items():
+                is_routed = ".experts." in f".{module_name}"
+                output_group = (args.moe_weight_channel_group_size if is_routed
+                                else args.shared_expert_weight_channel_group_size)
+                for field, expected in (
+                    ("weight_channel_group_size", _normalize_weight_channel_group_size(output_group)),
+                    ("weight_group_size", _normalize_group_size(args.group_size)),
+                    ("act_group_size", _normalize_group_size(args.act_group_size)),
+                ):
+                    if field in entry and entry[field] != expected:
+                        raise ValueError(f"Experiment plan changes {field} for {module_name}: {entry[field]!r}")
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -783,11 +846,18 @@ def main():
     # Calibration dataset setup
     # =============================================================================
 
+    timing = {}
+    memory = {}
     if args.wbits < 16 or args.abits <16:
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
         logger.info("=== start quantization ===")
         dataloader_start = time.perf_counter()
         # load calibration dataset
-        cache_dataloader = f'{args.cache_dir}/dataloader_{args.model_name}_{args.calib_dataset}_{args.nsamples}_{args.seq_length}.cache'
+        cache_dataloader = data_cache_path(
+            args.cache_dir, "dataloader", args.model, args.calib_dataset, args.seq_length,
+            seed=args.seed, nsamples=args.nsamples,
+        )
         if os.path.exists(cache_dataloader):
             dataloader = torch.load(cache_dataloader)
             logger.info(f"load calibration from {cache_dataloader}")
@@ -799,8 +869,9 @@ def main():
                 model=args.model,
                 seqlen=lm.seqlen,
             )
-            torch.save(dataloader, cache_dataloader)
+            save_data_cache(dataloader, cache_dataloader)
         dataloader_seconds = time.perf_counter() - dataloader_start
+        timing["calibration_dataloader_seconds"] = dataloader_seconds
         logger.info(f"[timing] calibration_dataloader_seconds: {dataloader_seconds:.6f}")
 
         _sync_cuda_for_timing()
@@ -810,45 +881,17 @@ def main():
         # Stage 1: Smooth_LM transform and smooth-dependent statistics
         # =============================================================================
 
-        if args.smooth:
-            smooth_stage = run_smooth_lm_stage(
-                lm=lm,
-                dataloader=dataloader,
-                logger=logger,
-                cache_dir=args.cache_dir,
-                model_path=args.model,
-                model_name=args.model_name,
-                calib_dataset=args.calib_dataset,
-                nsamples=args.nsamples,
-                seq_length=args.seq_length,
-                seed=args.seed,
-                attn_implementation=args.attn_implementation,
-                disable_act_stats_cache=args.disable_act_stats_cache,
-                refresh_act_stats_cache=args.refresh_act_stats_cache,
-                fc1_scale_merge=args.fc1_scale_merge,
-                alpha=args.alpha,
-                otsu_ratio=args.otsu_ratio,
-                otsu_smooth_rate=args.otsu_smooth_rate,
-                moe_down_smooth_mode=args.moe_down_smooth_mode,
-                act_mean_beta=args.act_mean_beta,
-                moe_outlier_score=args.moe_outlier_score,
-                args=args,
+        if needs_smooth_statistics(args):
+            timing["smooth_seconds"] = run_smooth_lm_stage(
+                lm=lm, args=args, dataloader=dataloader, logger=logger, move_model=True,
             )
-            args.moe_outlier_scores = smooth_stage["moe_outlier_scores"]
-        elif args.moe_outlier_topk > 0 and moe_outlier_score_can_prepare_without_smooth(args.moe_outlier_score):
-            logger.info(
-                "prepare module-level moe_outlier_scores before DuQuant "
-                f"without smooth; score_method={args.moe_outlier_score}"
-            )
+        elif args.moe_outlier_topk > 0:
             args.moe_outlier_scores = prepare_moe_outlier_scores(
-                lm.model,
-                score_method=args.moe_outlier_score,
-                args=args,
-                model_name=args.model_name,
-                logger=logger,
+                lm.model, score_method=args.moe_outlier_score, args=args,
+                model_name=args.model_name, logger=logger,
             )
 
-        if args.moe_outlier_topk > 0 and not args.moe_outlier_scores:
+        if args.moe_outlier_topk > 0 and args.moe_outlier_score != "shared_qerror" and not args.moe_outlier_scores:
             raise ValueError(
                 "--moe_outlier_topk > 0 requires non-empty args.moe_outlier_scores "
                 "before run_duquant_stage"
@@ -858,14 +901,17 @@ def main():
         # Stage 2: DuQuant layer-wise calibration and quantization
         # =============================================================================
 
-        run_duquant_stage(
+        timing["duquant_seconds"] = run_duquant_stage(
             lm=lm,
             duquant_args=args,
             dataloader=dataloader,
             logger=logger,
         )
         calibration_seconds = time.perf_counter() - calibration_start
+        timing["calibration_seconds"] = calibration_seconds
         logger.info(f"[timing] calibration_seconds: {calibration_seconds:.6f}")
+        if torch.cuda.is_available():
+            memory["peak_calibration_memory_gib"] = torch.cuda.max_memory_allocated() / 2**30
 
         dataloader = None
         gc.collect()
@@ -877,7 +923,74 @@ def main():
 
     logger.info(f"args.output_dir: {args.output_dir}")
     logger.info(f"args.tasks: {args.tasks}")
-    evaluate(lm, args, logger)
+    settings = {
+        key: getattr(args, key) for key in (
+            "wbits", "abits", "router_wbits", "router_abits", "weight_channel_group_size",
+            "router_weight_channel_group_size", "act_group_size", "smooth", "fc1_scale_merge",
+            "act_mean_beta", "moe_down_smooth_mode", "moe_outlier_topk",
+            "moe_outlier_quant", "moe_outlier_score", "fast_moe_down_calibration",
+            "fast_moe_calib_tokens", "attention_smooth", "moe_fc1_mode", "moe_outlier_scale_mode",
+            "attention_rotation", "moe_gate_up_rotation", "moe_down_rotation", "router_rotation",
+            "w_dynamic_method", "a_dynamic_method", "router_w_dynamic_method", "scale_search_steps",
+            "moe_weight_channel_group_size", "shared_expert_weight_channel_group_size", "lac", "swc",
+        )
+    }
+    settings.update(
+        weight_group_size=args.group_size,
+        symmetric=args.symmetric,
+        weight_zero_point_mode="symmetric" if args.symmetric else "affine",
+        activation_zero_point_mode="affine",
+        gate_up_rotation=args.moe_gate_up_rotation,  # Preserve the Phase 1A JSON field.
+        moe_outlier_isolate_activation=args.moe_outlier_isolate_activation,
+        qk_hadamard=args.attention_rotation,
+        shared_expert_gate_rotation=args.router_rotation if args.model_name == "qwen2_moe" else None,
+        layer_shared_ose_indices=(
+            args.moe_outlier_topk > 0 and args.moe_outlier_score in ("smooth_scale", "shared_random", "shared_qerror")
+        ),
+        mixed_precision=bool(args.moe_quant_plan_dict),
+        moe_quant_plan=args.moe_quant_plan,
+    )
+    result = {"model_name": args.model_name, "model_path": args.model, "quantization": settings}
+    if args.experiment_method:
+        result.update(method=args.experiment_method, seed=args.seed)
+    if args.experiment_implementation:
+        result["implementation"] = args.experiment_implementation
+    if args.experiment_granularity:
+        result.update(granularity=args.experiment_granularity, granularity_scope="routed_experts")
+    if timing:
+        result["calibration"] = {
+            "dataset": args.calib_dataset,
+            "dataset_source": dataset_cache_source(args.calib_dataset),
+            "seed": args.seed,
+            "nsamples": args.nsamples,
+            "seq_length": args.seq_length,
+        }
+        result["effective_quantization"] = _effective_quantization(lm.model)
+        if args.moe_outlier_topk > 0:
+            result["ose"] = _ose_summary(lm.model, args)
+        if args.down_ose_topk > 0 or args.experiment_method == "down_base":
+            result["down_ose"] = down_ose_summary(lm.model, args)
+        if args.fc1_act_mode != "legacy":
+            fc1_activation = summarize_fc1_activation(args)
+            reference_root = Path(__file__).resolve().parent / "experiments" / "acl_qwen_ose_2c"
+            fc1_activation.update(fc1_index_diagnostics(result, reference_root))
+            result["fc1_activation"] = fc1_activation
+    else:
+        result["quantization"] = {"wbits": 16, "abits": 16, "router_wbits": 16, "router_abits": 16}
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    evaluation = evaluate(lm, args, logger)
+    if torch.cuda.is_available():
+        memory["peak_evaluation_memory_gib"] = torch.cuda.max_memory_allocated() / 2**30
+    if memory:
+        result["memory"] = memory
+    timing.update(evaluation.pop("timing"))
+    result.update(evaluation, timing=timing)
+    if args.eval_ppl:
+        result["ppl_seq_length"] = lm.seqlen
+    (output_dir / "results.json").write_text(
+        json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8",
+    )
 
 
 if __name__ == "__main__":

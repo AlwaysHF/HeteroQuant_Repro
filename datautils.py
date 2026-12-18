@@ -1,11 +1,14 @@
 import pdb
 from transformers import AutoTokenizer
-from datasets import load_dataset
+from datasets import load_dataset, load_from_disk
 import numpy as np
 import torch
 import random
 import glob
 import os
+import hashlib
+import json
+from pathlib import Path
 
 
 def set_seed(seed):
@@ -13,11 +16,11 @@ def set_seed(seed):
     torch.random.manual_seed(seed)
 
 
-def get_tokenizer(model):
+def get_tokenizer(model, **kwargs):
     try:
-        return AutoTokenizer.from_pretrained(model, use_fast=False)
+        return AutoTokenizer.from_pretrained(model, use_fast=False, **kwargs)
     except ValueError:
-        return AutoTokenizer.from_pretrained(model, use_fast=True)
+        return AutoTokenizer.from_pretrained(model, use_fast=True, **kwargs)
 
 
 
@@ -38,12 +41,7 @@ def _hf_dataset_cache_roots():
     return deduped
 
 
-def _load_c4_from_arrow_cache(split):
-    try:
-        from datasets import Dataset, concatenate_datasets
-    except Exception:
-        return None
-
+def _c4_arrow_paths(split):
     patterns = []
     for root in _hf_dataset_cache_roots():
         base = os.path.join(root, "allenai___c4", "default-*", "0.0.0", "*")
@@ -55,7 +53,16 @@ def _load_c4_from_arrow_cache(split):
     paths = []
     for pattern in patterns:
         paths.extend(glob.glob(pattern))
-    paths = sorted(set(paths))
+    return sorted(set(paths))
+
+
+def _load_c4_from_arrow_cache(split):
+    try:
+        from datasets import Dataset, concatenate_datasets
+    except Exception:
+        return None
+
+    paths = _c4_arrow_paths(split)
     if not paths:
         return None
 
@@ -103,9 +110,95 @@ def _load_c4_split(split):
         raise
 
 
+DEFAULT_WIKITEXT2_PATH = Path("/home/linweikun/datasets/wikitext-2-raw-v1")
+
+
+def local_wikitext2_path():
+    path = os.environ.get("WIKITEXT2_PATH")
+    if path:
+        return Path(path).expanduser().resolve()
+    if DEFAULT_WIKITEXT2_PATH.is_dir():
+        return DEFAULT_WIKITEXT2_PATH.resolve()
+    return None
+
+
+def _file_identity(path):
+    info = path.stat()
+    return [str(path.resolve()), info.st_size, info.st_mtime_ns]
+
+
+def dataset_cache_source(name):
+    sources = {}
+    if "wikitext2" in name or name == "mix":
+        path = local_wikitext2_path()
+        sources["wikitext2"] = (
+            {"path": str(path), "files": [
+                _file_identity(file) for file in sorted(path.rglob("*")) if file.is_file()
+            ]} if path else "hf:wikitext/wikitext-2-raw-v1"
+        )
+    if "c4" in name or name == "mix":
+        sources["c4"] = {}
+        for split in ("train", "validation"):
+            local = _local_c4_data_files(split)
+            sources["c4"][split] = (
+                _file_identity(Path(local[split])) if local else {
+                    "hub": "allenai/c4",
+                    "arrow_fallback": [_file_identity(Path(file)) for file in _c4_arrow_paths(split)],
+                }
+            )
+    if "ptb" in name or name == "mix":
+        sources["ptb"] = "hf:ptb_text_only/penn_treebank"
+    if "pile" in name:
+        sources["pile"] = _file_identity(Path(PILE_PATH))
+    return sources
+
+
+def data_cache_path(cache_dir, kind, model, dataset, seqlen, *, seed=None, nsamples=None, **extra):
+    path = Path(model).expanduser()
+    model_source = str(path.resolve()) if path.is_dir() else str(model)
+    model_files = [
+        _file_identity(file) for file in sorted(path.iterdir())
+        if file.is_file() and file.suffix in {".json", ".txt", ".model", ".safetensors", ".bin"}
+    ] if path.is_dir() else []
+    key = {
+        "model": model_source,
+        "model_files": model_files,
+        "tokenizer": {"source": model_source, "loader": "slow_then_fast"},
+        "dataset": dataset,
+        "dataset_source": dataset_cache_source(dataset),
+        "seq_length": seqlen,
+        "seed": seed,
+        "nsamples": nsamples,
+        **extra,
+    }
+    digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:24]
+    return Path(cache_dir) / f"{kind}_v3_{digest}.cache"
+
+
+def save_data_cache(value, path, *, replace=True):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(f".tmp.{os.getpid()}")
+    try:
+        torch.save(value, temp)
+        if replace:
+            os.replace(temp, path)
+        else:
+            try:
+                os.link(temp, path)
+            except FileExistsError:
+                return False
+        return True
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+PILE_PATH = "/cpfs01/user/chenmengzhao/prompt_quantization/val.jsonl.zst"
+
+
 def get_pile(nsamples, seed, seqlen, model):
     print("get_pile")
-    traindata = load_dataset("json", data_files='/cpfs01/user/chenmengzhao/prompt_quantization/val.jsonl.zst', split="train")
+    traindata = load_dataset("json", data_files=PILE_PATH, split="train")
 
     tokenizer = get_tokenizer(model)
     trainenc = tokenizer("\n\n".join(traindata['text'][:1000]), return_tensors='pt')
@@ -124,10 +217,15 @@ def get_pile(nsamples, seed, seqlen, model):
 
 def get_wikitext2(nsamples, seed, seqlen, model):
     print("get_wikitext2")
-    traindata = load_dataset('wikitext', 'wikitext-2-raw-v1', split='train') # hugging-face hub path: 'wikitext'
-    testdata = load_dataset('wikitext', 'wikitext-2-raw-v1', split='test') # hugging-face hub path: 'wikitext'
-
-    tokenizer = get_tokenizer(model)
+    local_path = local_wikitext2_path()
+    if local_path is not None:
+        dataset = load_from_disk(str(local_path))
+        traindata, testdata = dataset["train"], dataset["test"]
+        tokenizer = get_tokenizer(model, local_files_only=True)
+    else:
+        traindata = load_dataset("wikitext", "wikitext-2-raw-v1", split="train")
+        testdata = load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
+        tokenizer = get_tokenizer(model)
     trainenc = tokenizer("\n\n".join(traindata['text']), return_tensors='pt')
     testenc = tokenizer("\n\n".join(testdata['text']), return_tensors='pt')
 

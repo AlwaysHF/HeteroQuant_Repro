@@ -25,6 +25,7 @@ MOE_OUTLIER_SCORE_CHOICES = (
     "weight_max",
     "weight_error",
     "random",
+    "shared_random",
     "shared_scale",
     "expert_p99_mean",
     "layer_shared_scale",
@@ -37,14 +38,6 @@ MOE_OUTLIER_WEIGHT_SCORE_METHODS = ("weight_max", "weight_error", "expert_p99_me
 
 def normalize_moe_outlier_score(score_method):
     return MOE_OUTLIER_SCORE_ALIASES.get(score_method, score_method)
-
-
-def moe_outlier_score_requires_smooth(score_method):
-    return normalize_moe_outlier_score(score_method) in ("smooth_scale", "shared_scale")
-
-
-def moe_outlier_score_can_prepare_without_smooth(score_method):
-    return normalize_moe_outlier_score(score_method) in MOE_OUTLIER_WEIGHT_SCORE_METHODS
 
 
 def _normalize_group_size(value):
@@ -178,11 +171,16 @@ def fake_quant_weight_for_outlier_score(weight, n_bits, symmetric, group_size=No
 
 
 @torch.no_grad()
-def weight_quant_error_by_input_channel(module, args):
+def weight_quant_error_by_input_channel(module, args, module_name=""):
     n_bits = int(getattr(args, "wbits", 16))
     symmetric = bool(getattr(args, "symmetric", False))
     group_size = getattr(args, "group_size", None)
     weight_channel_group_size = getattr(args, "weight_channel_group_size", None)
+    group_attr = ("shared_expert_weight_channel_group_size" if ".shared_expert." in module_name
+                  else "moe_weight_channel_group_size")
+    group = getattr(args, group_attr, None)
+    if group is not None:
+        weight_channel_group_size = group
     weight = module.weight.detach().float().cpu()
     quant_weight = fake_quant_weight_for_outlier_score(
         weight,
@@ -211,6 +209,13 @@ def _random_by_input_channel(module, module_name):
     generator = torch.Generator(device="cpu")
     generator.manual_seed(seed)
     return torch.rand(module.in_features, generator=generator)
+
+
+def _shared_random_scores(layer_name, hidden_size, seed):
+    digest = hashlib.sha256(f"{seed}:{layer_name}".encode()).digest()
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(int.from_bytes(digest[:8], "big"))
+    return torch.randperm(hidden_size, generator=generator).float() + 1
 
 
 def _clean_scores(scores):
@@ -246,7 +251,7 @@ def _module_weight_score(module, module_name, score_method, args, logger):
     if score_method == "weight_max":
         scores = _weight_max_by_input_channel(module)
     elif score_method == "weight_error":
-        scores = weight_quant_error_by_input_channel(module, args)
+        scores = weight_quant_error_by_input_channel(module, args, module_name)
     elif score_method == "expert_p99_mean":
         scores = _weight_p99_mean_by_input_channel(module)
     elif score_method == "random":
@@ -290,9 +295,8 @@ def _add_expert_scores(
     score_method = normalize_moe_outlier_score(score_method)
     gate_name = f"{module_name}.gate_proj"
     up_name = f"{module_name}.up_proj"
-    if score_method == "smooth_scale":
-        scores[gate_name] = _sanitize_or_fallback(layer_score, gate_proj, gate_name, logger)
-        scores[up_name] = _sanitize_or_fallback(layer_score, up_proj, up_name, logger)
+    if score_method in ("smooth_scale", "shared_random"):
+        scores[gate_name] = scores[up_name] = layer_score
     elif score_method == "shared_scale":
         scores[gate_name] = _sanitize_or_fallback(expert_score, gate_proj, gate_name, logger)
         scores[up_name] = _sanitize_or_fallback(expert_score, up_proj, up_name, logger)
@@ -315,60 +319,30 @@ def prepare_moe_outlier_scores(
     if int(getattr(args, "moe_outlier_topk", 0)) <= 0:
         return {}
     score_method = normalize_moe_outlier_score(score_method)
-    if score_method not in ("smooth_scale", "shared_scale", "weight_max", "weight_error", "expert_p99_mean", "random"):
+    if score_method not in ("smooth_scale", "shared_scale", "shared_random", *MOE_OUTLIER_WEIGHT_SCORE_METHODS):
         raise ValueError(f"unsupported moe_outlier_score: {score_method}")
 
     scores = {}
     seen_moe_layer = False
     for layer_name, module in model.named_modules():
-        if isinstance(module, OlmoeDecoderLayer):
+        if isinstance(module, (OlmoeDecoderLayer, Qwen2MoeDecoderLayer)):
             seen_moe_layer = True
-            layer_score = _smooth_scale_for_layer(layer_name, moe_fc1_smooth_scales) if score_method == "smooth_scale" else None
-            for expert_idx, expert in enumerate(module.mlp.experts):
-                expert_name = f"{layer_name}.mlp.experts.{expert_idx}"
-                expert_score = _expert_activation_scale(expert_name, act_scales) if score_method == "shared_scale" else None
-                _add_expert_scores(
-                    scores,
-                    expert_name,
-                    expert.gate_proj,
-                    expert.up_proj,
-                    score_method,
-                    args,
-                    logger,
-                    layer_score=layer_score,
-                    expert_score=expert_score,
-                )
+            layer_score = None
+            if score_method == "smooth_scale":
+                layer_score = _clean_scores(_smooth_scale_for_layer(layer_name, moe_fc1_smooth_scales))
+            elif score_method == "shared_random":
+                layer_score = _shared_random_scores(layer_name, module.mlp.gate.in_features, args.seed)
 
-        elif isinstance(module, Qwen2MoeDecoderLayer):
-            seen_moe_layer = True
-            layer_score = _smooth_scale_for_layer(layer_name, moe_fc1_smooth_scales) if score_method == "smooth_scale" else None
-            for expert_idx, expert in enumerate(module.mlp.experts):
-                expert_name = f"{layer_name}.mlp.experts.{expert_idx}"
+            experts = [(f"experts.{i}", expert) for i, expert in enumerate(module.mlp.experts)]
+            if isinstance(module, Qwen2MoeDecoderLayer):
+                experts.append(("shared_expert", module.mlp.shared_expert))
+            for suffix, expert in experts:
+                expert_name = f"{layer_name}.mlp.{suffix}"
                 expert_score = _expert_activation_scale(expert_name, act_scales) if score_method == "shared_scale" else None
                 _add_expert_scores(
-                    scores,
-                    expert_name,
-                    expert.gate_proj,
-                    expert.up_proj,
-                    score_method,
-                    args,
-                    logger,
-                    layer_score=layer_score,
-                    expert_score=expert_score,
+                    scores, expert_name, expert.gate_proj, expert.up_proj, score_method,
+                    args, logger, layer_score=layer_score, expert_score=expert_score,
                 )
-            shared_expert_name = f"{layer_name}.mlp.shared_expert"
-            shared_expert_score = _expert_activation_scale(shared_expert_name, act_scales) if score_method == "shared_scale" else None
-            _add_expert_scores(
-                scores,
-                shared_expert_name,
-                module.mlp.shared_expert.gate_proj,
-                module.mlp.shared_expert.up_proj,
-                score_method,
-                args,
-                logger,
-                layer_score=layer_score,
-                expert_score=shared_expert_score,
-            )
 
         elif isinstance(module, PanguProMoEDecoderLayer):
             raise NotImplementedError(

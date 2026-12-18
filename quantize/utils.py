@@ -31,12 +31,20 @@ def set_calibration_state(model, mode):
 
 
 @torch.no_grad()
-def quant_inplace(model):
+def quant_inplace(model, weight_observers=None):
     for name, module in model.named_modules():
+        observe = weight_observers.get(module) if weight_observers is not None else None
         if isinstance(module, QuantLinear):
-            module.weight = module.weight_quantizer(module.weight, return_no_quant=False)
+            quantized = module.weight_quantizer(module.weight, return_no_quant=False)
+            if observe is not None:
+                observe(module.weight, quantized)
+            module.weight = quantized
+            del quantized
         elif hasattr(module, "quantize_weight_inplace"):
-            module.quantize_weight_inplace()
+            if observe is None:
+                module.quantize_weight_inplace()
+            else:
+                module.quantize_weight_inplace(observe)
 
 @torch.no_grad()
 def quant_soft_inplace(model):
