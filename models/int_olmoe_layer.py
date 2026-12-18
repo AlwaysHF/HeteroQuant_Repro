@@ -141,30 +141,25 @@ def _normalize_weight_channel_group_size(value):
 def _resolve_moe_proj_quant_params(args, module_name: str, weight_quant_params: dict, act_quant_params: dict):
     weight_params = dict(weight_quant_params)
     act_params = dict(act_quant_params)
+    group = getattr(args, "moe_weight_channel_group_size", None)
+    if group is not None:
+        weight_params["weight_channel_group_size"] = group
     entry = _get_moe_quant_plan_entry(args, module_name)
     if entry is not None:
         weight_params["n_bits"] = int(entry["wbits"])
         act_params["n_bits"] = int(entry["abits"])
-        if "weight_group_size" in entry:
-            weight_params["group_size"] = _normalize_group_size(entry.get("weight_group_size"))
-        elif "w_group_size" in entry:
-            weight_params["group_size"] = _normalize_group_size(entry.get("w_group_size"))
-        if "weight_channel_group_size" in entry:
-            weight_params["weight_channel_group_size"] = _normalize_weight_channel_group_size(
-                entry.get("weight_channel_group_size")
-            )
-        elif "w_channel_group_size" in entry:
-            weight_params["weight_channel_group_size"] = _normalize_weight_channel_group_size(
-                entry.get("w_channel_group_size")
-            )
-        elif "output_channel_group_size" in entry:
-            weight_params["weight_channel_group_size"] = _normalize_weight_channel_group_size(
-                entry.get("output_channel_group_size")
-            )
-        if "act_group_size" in entry:
-            act_params["act_group_size"] = _normalize_group_size(entry.get("act_group_size"))
-        elif "a_group_size" in entry:
-            act_params["act_group_size"] = _normalize_group_size(entry.get("a_group_size"))
+        for params, target, keys, normalize in (
+            (weight_params, "group_size", ("weight_group_size", "w_group_size"), _normalize_group_size),
+            (weight_params, "weight_channel_group_size",
+             ("weight_channel_group_size", "w_channel_group_size", "output_channel_group_size"),
+             _normalize_weight_channel_group_size),
+            (act_params, "act_group_size", ("act_group_size", "a_group_size", "activation_group_size"),
+             _normalize_group_size),
+        ):
+            for key in keys:
+                if key in entry:
+                    params[target] = normalize(entry[key])
+                    break
     return weight_params, act_params, entry
 
 
@@ -339,8 +334,8 @@ class QuantOlmoeMLP(nn.Module):
         up_proj=None,
     ):
         super().__init__()
-        disable_gate_up_rotate = getattr(args, "disable_moe_gate_up_duquant_rotation", False)
-        gate_up_rotate = not disable_gate_up_rotate
+        gate_up_rotate = getattr(args, "moe_gate_up_rotation",
+                                 not getattr(args, "disable_moe_gate_up_duquant_rotation", False))
         gate_proj = gate_proj if gate_proj is not None else org_module.gate_proj
         up_proj = up_proj if up_proj is not None else org_module.up_proj
 
@@ -371,6 +366,7 @@ class QuantOlmoeMLP(nn.Module):
             down_weight_quant_params,
             down_act_quant_params,
             f"{module_name}.down_proj",
+            rotate=getattr(args, "moe_down_rotation", True),
         )
         self.up_proj = QuantLinear(
             up_proj,
@@ -432,29 +428,32 @@ class QuantOlmoeAttention(nn.Module):
                 f" and `num_heads`: {self.num_heads})."
             )
         
+        attention_rotate = getattr(args, "attention_rotation", True)
         self.k_proj = QuantLinear(
             org_module.k_proj,
             args.k_weight_quant_params,
-            args.k_act_quant_params, "k_proj"
+            args.k_act_quant_params, "k_proj", rotate=attention_rotate
         )
         self.v_proj = QuantLinear(
             org_module.v_proj,
             args.v_weight_quant_params,
-            args.v_act_quant_params, "v_proj"
+            args.v_act_quant_params, "v_proj", rotate=attention_rotate
         )
         self.q_proj = QuantLinear(
             org_module.q_proj,
             args.q_weight_quant_params,
-            args.q_act_quant_params, "q_proj"
+            args.q_act_quant_params, "q_proj", rotate=attention_rotate
         )
         self.o_proj = QuantLinear(
-            org_module.o_proj, args.o_weight_quant_params, args.o_act_quant_params, "o_proj"
+            org_module.o_proj, args.o_weight_quant_params, args.o_act_quant_params, "o_proj", rotate=attention_rotate
         )
         self.qkt_matmul = QuantMatMul(
-            args.q_quant_params, args.k_quant_params, "qkt_matmul", matmul_func=torch.matmul, rotate=None
+            args.q_quant_params, args.k_quant_params, "qkt_matmul", matmul_func=torch.matmul,
+            rotate=None if attention_rotate else False
         )
         self.pv_matmul = QuantMatMul(
-            args.p_quant_params, args.v_quant_params, "pv_matmul", matmul_func=torch.matmul, rotate=None
+            args.p_quant_params, args.v_quant_params, "pv_matmul", matmul_func=torch.matmul,
+            rotate=None if attention_rotate else False
         )
 
         self.use_weight_quant = False
@@ -555,7 +554,11 @@ class QuantOlmoeSparseMoeBlock(nn.Module):
         self.num_experts = config.num_experts
         self.top_k = config.num_experts_per_tok
         self.norm_topk_prob = config.norm_topk_prob
-        self.gate = QuantLinear(org_module.gate, args.router_weight_quant_params, args.router_act_quant_params, "router")
+        router_rotate = getattr(args, "router_rotation", True)
+        self.gate = QuantLinear(
+            org_module.gate, args.router_weight_quant_params, args.router_act_quant_params, "router",
+            rotate=router_rotate,
+        )
         outlier_topk = min(int(getattr(args, "moe_outlier_topk", 0)), config.hidden_size)
 
         experts = []

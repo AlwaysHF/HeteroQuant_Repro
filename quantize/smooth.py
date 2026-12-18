@@ -210,6 +210,11 @@ def _build_eaquant_fc1_smooth_scale(
 
 
 
+def normalize_moe_activation_scale(stat, beta):
+    scale = stat.flatten().clamp(min=1e-5)
+    return (scale / scale.mean().clamp(min=1e-5) * beta).clamp(min=1e-5)
+
+
 @torch.no_grad()
 def build_moe_fc1_smooth_scales(moe_act_stats, act_mean_beta=2.0, model=None):
     smooth_scales = {}
@@ -223,10 +228,10 @@ def build_moe_fc1_smooth_scales(moe_act_stats, act_mean_beta=2.0, model=None):
             scale = stat_value.to(
                 device=ref_module.weight.device,
                 dtype=ref_module.weight.dtype,
-            ).flatten().clamp(min=1e-5)
+            )
         else:
-            scale = stat_value.detach().float().cpu().flatten().clamp(min=1e-5)
-        scale = (scale / scale.mean().clamp(min=1e-5) * beta).clamp(min=1e-5)
+            scale = stat_value.detach().float().cpu()
+        scale = normalize_moe_activation_scale(scale, beta)
         smooth_scales[stat_key] = scale.detach().cpu()
     return smooth_scales
 
@@ -295,6 +300,7 @@ def scale_fc_fc(fc1, fc2, scales):
         assert torch.isnan(p).sum() == 0
     for p in fc2.parameters():
         assert torch.isnan(p).sum() == 0
+    return scales
 
 
 @torch.no_grad()
@@ -312,14 +318,13 @@ def smooth_lm(
     moe_down_smooth_mode="duquant",
     moe_fc1_smooth_scales=None,
     logger=None,
+    attention_smooth=True,
+    qwen_down_scales=None,
 ):
-    if fc1_scale_merge not in ("act_mean", "act_p99", "max"):
-        raise ValueError(
-            f"unsupported fc1_scale_merge={fc1_scale_merge!r}; "
-            "current MoE fc1 smoothing expects act_mean, act_p99, or EAQuant max"
-        )
+    if fc1_scale_merge not in ("none", "act_mean", "act_p99", "max", "smoothquant"):
+        raise ValueError(f"unsupported MoE FC1 smoothing mode: {fc1_scale_merge!r}")
     use_eaquant_merge = fc1_scale_merge == "max"
-    if use_eaquant_merge and moe_fc1_smooth_scales is None:
+    if fc1_scale_merge in ("max", "smoothquant") and moe_fc1_smooth_scales is None:
         moe_fc1_smooth_scales = {}
 
     for name, module in model.named_modules():
@@ -330,70 +335,76 @@ def smooth_lm(
             dev = module.self_attn.q_proj.weight.device
             logger.info(f"[smooth_lm] name: {name}")
             
-            logger.info("smooth qkv")
-            attn_ln = module.input_layernorm
-            qkv = [module.self_attn.q_proj, module.self_attn.k_proj, module.self_attn.v_proj]
-            sp_name = name + '.self_attn.q_proj'
-            logger.info(f"[smooth_lm] sp_name: {sp_name}")
-            logger.info("get_scale")
-            sm_scales = get_scale(qkv, scales[sp_name], alpha)
-            logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales,sm_scales.max(), sm_scales.min(), sm_scales.shape))
-            smooth_ln_fcs(attn_ln, qkv, sm_scales)
-
-            if module.self_attn.v_proj.weight.shape == module.self_attn.o_proj.weight.shape:
-                logging.info("smooth vo")
-                prev_op = module.self_attn.v_proj
-                layers = [module.self_attn.o_proj]
-                sp_name = name + '.self_attn.o_proj'
+            if attention_smooth:
+                logger.info("smooth qkv")
+                attn_ln = module.input_layernorm
+                qkv = [module.self_attn.q_proj, module.self_attn.k_proj, module.self_attn.v_proj]
+                sp_name = name + '.self_attn.q_proj'
                 logger.info(f"[smooth_lm] sp_name: {sp_name}")
                 logger.info("get_scale")
-                sm_scales = get_scale(layers[0], scales[sp_name], alpha)
+                sm_scales = get_scale(qkv, scales[sp_name], alpha)
                 logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales,sm_scales.max(), sm_scales.min(), sm_scales.shape))
-                scale_fc_fc(prev_op, layers[0], sm_scales)
-            
+                smooth_ln_fcs(attn_ln, qkv, sm_scales)
 
-            logging.info(f"smooth mlp.gate, up_proj/gate_proj in mlp.experts")
-            ffn_ln = module.post_attention_layernorm
-            fc1 = [module.mlp.gate] + [module.mlp.experts[i].gate_proj for i in range(expert_num)] + [module.mlp.experts[i].up_proj for i in range(expert_num)]
-            sp_name = name + '.mlp.gate'
-            if use_eaquant_merge:
-                fc1_split = [module.mlp.gate] + [[module.mlp.experts[i].gate_proj, module.mlp.experts[i].up_proj] for i in range(expert_num)]
-                sp_name_list = [sp_name] + [name + f'.mlp.experts.{i}.up_proj' for i in range(expert_num)]
-                logger.info("use EAQuant merge_scale for MoE fc1 smooth scale")
-                sm_scales = _build_eaquant_fc1_smooth_scale(
-                    fc1_split=fc1_split,
-                    sp_name_list=sp_name_list,
-                    scales=scales,
-                    act_samples=act_samples,
-                    weight_scores=weight_scores,
-                    router_logits=router_logits,
-                    layer_gate_name=sp_name,
-                    expert_num=expert_num,
-                    select_expert_num=select_expert_num,
-                    share_expert_num=share_expert_num,
-                    fc1_scale_merge=fc1_scale_merge,
-                    alpha=alpha,
-                    logger=logger,
-                )
-                moe_fc1_smooth_scales[sp_name] = sm_scales.detach().cpu()
-            else:
-                logger.info(f"[smooth_lm] sp_name: {sp_name}")
-                logger.info(f"use prebuilt MoE fc1 smooth scale from {fc1_scale_merge}")
-                sm_scales = _get_moe_fc1_smooth_scale(moe_fc1_smooth_scales, sp_name, module.mlp.gate)
-                logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales,sm_scales.max(), sm_scales.min(), sm_scales.shape))
-            smooth_ln_fcs(ffn_ln, fc1, sm_scales)
-
-            for i in range(expert_num):
-                logging.info(f"smooth down_proj in mlp.experts.{i}")
-                prev_op = module.mlp.experts[i].up_proj
-                layers = [module.mlp.experts[i].down_proj]
-                sp_name = name + f'.mlp.experts.{i}.down_proj'
-                if sp_name in scales.keys():
+                if module.self_attn.v_proj.weight.shape == module.self_attn.o_proj.weight.shape:
+                    logging.info("smooth vo")
+                    prev_op = module.self_attn.v_proj
+                    layers = [module.self_attn.o_proj]
+                    sp_name = name + '.self_attn.o_proj'
                     logger.info(f"[smooth_lm] sp_name: {sp_name}")
-                    logger.info(f"get_moe_down_smooth_scale mode={moe_down_smooth_mode}")
-                    sm_scales = get_moe_down_smooth_scale(layers[0], scales, act_per_channel_scales, sp_name, dev, alpha, otsu_ratio, otsu_smooth_rate, mode=moe_down_smooth_mode)
+                    logger.info("get_scale")
+                    sm_scales = get_scale(layers[0], scales[sp_name], alpha)
                     logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales,sm_scales.max(), sm_scales.min(), sm_scales.shape))
                     scale_fc_fc(prev_op, layers[0], sm_scales)
+            
+
+            if fc1_scale_merge != "none":
+                logging.info(f"smooth mlp.gate, up_proj/gate_proj in mlp.experts")
+                ffn_ln = module.post_attention_layernorm
+                fc1 = [module.mlp.gate] + [module.mlp.experts[i].gate_proj for i in range(expert_num)] + [module.mlp.experts[i].up_proj for i in range(expert_num)]
+                sp_name = name + '.mlp.gate'
+                if use_eaquant_merge:
+                    fc1_split = [module.mlp.gate] + [[module.mlp.experts[i].gate_proj, module.mlp.experts[i].up_proj] for i in range(expert_num)]
+                    sp_name_list = [sp_name] + [name + f'.mlp.experts.{i}.up_proj' for i in range(expert_num)]
+                    logger.info("use EAQuant merge_scale for MoE fc1 smooth scale")
+                    sm_scales = _build_eaquant_fc1_smooth_scale(
+                        fc1_split=fc1_split,
+                        sp_name_list=sp_name_list,
+                        scales=scales,
+                        act_samples=act_samples,
+                        weight_scores=weight_scores,
+                        router_logits=router_logits,
+                        layer_gate_name=sp_name,
+                        expert_num=expert_num,
+                        select_expert_num=select_expert_num,
+                        share_expert_num=share_expert_num,
+                        fc1_scale_merge=fc1_scale_merge,
+                        alpha=alpha,
+                        logger=logger,
+                    )
+                    moe_fc1_smooth_scales[sp_name] = sm_scales.detach().cpu()
+                elif fc1_scale_merge == "smoothquant":
+                    sm_scales = get_scale(fc1, scales[sp_name], alpha)
+                    moe_fc1_smooth_scales[sp_name] = sm_scales.detach().cpu()
+                else:
+                    logger.info(f"[smooth_lm] sp_name: {sp_name}")
+                    logger.info(f"use prebuilt MoE fc1 smooth scale from {fc1_scale_merge}")
+                    sm_scales = _get_moe_fc1_smooth_scale(moe_fc1_smooth_scales, sp_name, module.mlp.gate)
+                    logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales,sm_scales.max(), sm_scales.min(), sm_scales.shape))
+                smooth_ln_fcs(ffn_ln, fc1, sm_scales)
+
+            if moe_down_smooth_mode != "none":
+                for i in range(expert_num):
+                    logging.info(f"smooth down_proj in mlp.experts.{i}")
+                    prev_op = module.mlp.experts[i].up_proj
+                    layers = [module.mlp.experts[i].down_proj]
+                    sp_name = name + f'.mlp.experts.{i}.down_proj'
+                    if sp_name in scales.keys():
+                        logger.info(f"[smooth_lm] sp_name: {sp_name}")
+                        logger.info(f"get_moe_down_smooth_scale mode={moe_down_smooth_mode}")
+                        sm_scales = get_moe_down_smooth_scale(layers[0], scales, act_per_channel_scales, sp_name, dev, alpha, otsu_ratio, otsu_smooth_rate, mode=moe_down_smooth_mode)
+                        logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales,sm_scales.max(), sm_scales.min(), sm_scales.shape))
+                        scale_fc_fc(prev_op, layers[0], sm_scales)
 
         elif isinstance(module, (Qwen2MoeDecoderLayer)):
             expert_num = module.mlp.num_experts
@@ -402,84 +413,94 @@ def smooth_lm(
             dev = module.self_attn.q_proj.weight.device
             logger.info(f"[smooth_lm] name: {name}")
 
-            logger.info("smooth qkv")
-            attn_ln = module.input_layernorm
-            qkv = [module.self_attn.q_proj, module.self_attn.k_proj, module.self_attn.v_proj]
-            sp_name = name + '.self_attn.q_proj'
-            logger.info(f"[smooth_lm] sp_name: {sp_name}")
-            sm_scales = get_scale(qkv, scales[sp_name], alpha)
-            logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales, sm_scales.max(), sm_scales.min(), sm_scales.shape))
-            smooth_ln_fcs(attn_ln, qkv, sm_scales)
-
-            if module.self_attn.v_proj.weight.shape == module.self_attn.o_proj.weight.shape:
-                logger.info("smooth vo")
-                prev_op = module.self_attn.v_proj
-                layers = [module.self_attn.o_proj]
-                sp_name = name + '.self_attn.o_proj'
+            if attention_smooth:
+                logger.info("smooth qkv")
+                attn_ln = module.input_layernorm
+                qkv = [module.self_attn.q_proj, module.self_attn.k_proj, module.self_attn.v_proj]
+                sp_name = name + '.self_attn.q_proj'
                 logger.info(f"[smooth_lm] sp_name: {sp_name}")
-                sm_scales = get_scale(layers[0], scales[sp_name], alpha)
+                sm_scales = get_scale(qkv, scales[sp_name], alpha)
                 logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales, sm_scales.max(), sm_scales.min(), sm_scales.shape))
-                scale_fc_fc(prev_op, layers[0], sm_scales)
+                smooth_ln_fcs(attn_ln, qkv, sm_scales)
 
-            logger.info("smooth qwen2_moe mlp.gate/shared_expert_gate and expert/shared gate/up")
-            ffn_ln = module.post_attention_layernorm
-            fc1 = [module.mlp.gate, module.mlp.shared_expert_gate]
-            fc1 += [module.mlp.experts[i].gate_proj for i in range(expert_num)]
-            fc1 += [module.mlp.experts[i].up_proj for i in range(expert_num)]
-            fc1 += [module.mlp.shared_expert.gate_proj, module.mlp.shared_expert.up_proj]
-            sp_name = name + '.mlp.gate'
-            if use_eaquant_merge:
-                fc1_split = [module.mlp.gate]
-                fc1_split += [[module.mlp.experts[i].gate_proj, module.mlp.experts[i].up_proj] for i in range(expert_num)]
-                fc1_split += [[module.mlp.shared_expert.gate_proj, module.mlp.shared_expert.up_proj]]
-                sp_name_list = [sp_name]
-                sp_name_list += [name + f'.mlp.experts.{i}.up_proj' for i in range(expert_num)]
-                sp_name_list += [name + '.mlp.shared_expert.up_proj']
-                logger.info("use EAQuant merge_scale for qwen2_moe fc1 smooth scale")
-                sm_scales = _build_eaquant_fc1_smooth_scale(
-                    fc1_split=fc1_split,
-                    sp_name_list=sp_name_list,
-                    scales=scales,
-                    act_samples=act_samples,
-                    weight_scores=weight_scores,
-                    router_logits=router_logits,
-                    layer_gate_name=sp_name,
-                    expert_num=expert_num,
-                    select_expert_num=select_expert_num,
-                    share_expert_num=share_expert_num,
-                    fc1_scale_merge=fc1_scale_merge,
-                    alpha=alpha,
-                    logger=logger,
-                )
-                moe_fc1_smooth_scales[sp_name] = sm_scales.detach().cpu()
-            else:
-                logger.info(f"[smooth_lm] sp_name: {sp_name}")
-                logger.info(f"use prebuilt MoE fc1 smooth scale from {fc1_scale_merge}")
-                sm_scales = _get_moe_fc1_smooth_scale(moe_fc1_smooth_scales, sp_name, module.mlp.gate)
-                logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales, sm_scales.max(), sm_scales.min(), sm_scales.shape))
-            smooth_ln_fcs(ffn_ln, fc1, sm_scales)
+                if module.self_attn.v_proj.weight.shape == module.self_attn.o_proj.weight.shape:
+                    logger.info("smooth vo")
+                    prev_op = module.self_attn.v_proj
+                    layers = [module.self_attn.o_proj]
+                    sp_name = name + '.self_attn.o_proj'
+                    logger.info(f"[smooth_lm] sp_name: {sp_name}")
+                    sm_scales = get_scale(layers[0], scales[sp_name], alpha)
+                    logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales, sm_scales.max(), sm_scales.min(), sm_scales.shape))
+                    scale_fc_fc(prev_op, layers[0], sm_scales)
 
-            for i in range(expert_num):
-                logger.info(f"smooth down_proj in mlp.experts.{i}")
-                prev_op = module.mlp.experts[i].up_proj
-                layers = [module.mlp.experts[i].down_proj]
-                sp_name = name + f'.mlp.experts.{i}.down_proj'
+            if fc1_scale_merge != "none":
+                logger.info("smooth qwen2_moe mlp.gate/shared_expert_gate and expert/shared gate/up")
+                ffn_ln = module.post_attention_layernorm
+                fc1 = [module.mlp.gate, module.mlp.shared_expert_gate]
+                fc1 += [module.mlp.experts[i].gate_proj for i in range(expert_num)]
+                fc1 += [module.mlp.experts[i].up_proj for i in range(expert_num)]
+                fc1 += [module.mlp.shared_expert.gate_proj, module.mlp.shared_expert.up_proj]
+                sp_name = name + '.mlp.gate'
+                if use_eaquant_merge:
+                    fc1_split = [module.mlp.gate]
+                    fc1_split += [[module.mlp.experts[i].gate_proj, module.mlp.experts[i].up_proj] for i in range(expert_num)]
+                    fc1_split += [[module.mlp.shared_expert.gate_proj, module.mlp.shared_expert.up_proj]]
+                    sp_name_list = [sp_name]
+                    sp_name_list += [name + f'.mlp.experts.{i}.up_proj' for i in range(expert_num)]
+                    sp_name_list += [name + '.mlp.shared_expert.up_proj']
+                    logger.info("use EAQuant merge_scale for qwen2_moe fc1 smooth scale")
+                    sm_scales = _build_eaquant_fc1_smooth_scale(
+                        fc1_split=fc1_split,
+                        sp_name_list=sp_name_list,
+                        scales=scales,
+                        act_samples=act_samples,
+                        weight_scores=weight_scores,
+                        router_logits=router_logits,
+                        layer_gate_name=sp_name,
+                        expert_num=expert_num,
+                        select_expert_num=select_expert_num,
+                        share_expert_num=share_expert_num,
+                        fc1_scale_merge=fc1_scale_merge,
+                        alpha=alpha,
+                        logger=logger,
+                    )
+                    moe_fc1_smooth_scales[sp_name] = sm_scales.detach().cpu()
+                elif fc1_scale_merge == "smoothquant":
+                    sm_scales = get_scale(fc1, scales[sp_name], alpha)
+                    moe_fc1_smooth_scales[sp_name] = sm_scales.detach().cpu()
+                else:
+                    logger.info(f"[smooth_lm] sp_name: {sp_name}")
+                    logger.info(f"use prebuilt MoE fc1 smooth scale from {fc1_scale_merge}")
+                    sm_scales = _get_moe_fc1_smooth_scale(moe_fc1_smooth_scales, sp_name, module.mlp.gate)
+                    logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales, sm_scales.max(), sm_scales.min(), sm_scales.shape))
+                smooth_ln_fcs(ffn_ln, fc1, sm_scales)
+
+            if moe_down_smooth_mode != "none":
+                for i in range(expert_num):
+                    logger.info(f"smooth down_proj in mlp.experts.{i}")
+                    prev_op = module.mlp.experts[i].up_proj
+                    layers = [module.mlp.experts[i].down_proj]
+                    sp_name = name + f'.mlp.experts.{i}.down_proj'
+                    if sp_name in scales.keys():
+                        logger.info(f"[smooth_lm] sp_name: {sp_name}")
+                        logger.info(f"get_moe_down_smooth_scale mode={moe_down_smooth_mode}")
+                        sm_scales = get_moe_down_smooth_scale(layers[0], scales, act_per_channel_scales, sp_name, dev, alpha, otsu_ratio, otsu_smooth_rate, mode=moe_down_smooth_mode)
+                        logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales, sm_scales.max(), sm_scales.min(), sm_scales.shape))
+                        applied_scale = scale_fc_fc(prev_op, layers[0], sm_scales)
+                        if qwen_down_scales is not None:
+                            qwen_down_scales[sp_name] = applied_scale.float().cpu()
+
+                prev_op = module.mlp.shared_expert.up_proj
+                layers = [module.mlp.shared_expert.down_proj]
+                sp_name = name + '.mlp.shared_expert.down_proj'
                 if sp_name in scales.keys():
                     logger.info(f"[smooth_lm] sp_name: {sp_name}")
                     logger.info(f"get_moe_down_smooth_scale mode={moe_down_smooth_mode}")
                     sm_scales = get_moe_down_smooth_scale(layers[0], scales, act_per_channel_scales, sp_name, dev, alpha, otsu_ratio, otsu_smooth_rate, mode=moe_down_smooth_mode)
                     logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales, sm_scales.max(), sm_scales.min(), sm_scales.shape))
-                    scale_fc_fc(prev_op, layers[0], sm_scales)
-
-            prev_op = module.mlp.shared_expert.up_proj
-            layers = [module.mlp.shared_expert.down_proj]
-            sp_name = name + '.mlp.shared_expert.down_proj'
-            if sp_name in scales.keys():
-                logger.info(f"[smooth_lm] sp_name: {sp_name}")
-                logger.info(f"get_moe_down_smooth_scale mode={moe_down_smooth_mode}")
-                sm_scales = get_moe_down_smooth_scale(layers[0], scales, act_per_channel_scales, sp_name, dev, alpha, otsu_ratio, otsu_smooth_rate, mode=moe_down_smooth_mode)
-                logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales, sm_scales.max(), sm_scales.min(), sm_scales.shape))
-                scale_fc_fc(prev_op, layers[0], sm_scales)
+                    applied_scale = scale_fc_fc(prev_op, layers[0], sm_scales)
+                    if qwen_down_scales is not None:
+                        qwen_down_scales[sp_name] = applied_scale.float().cpu()
 
         elif isinstance(module, (PanguProMoEDecoderLayer)):
             expert_num = 64
@@ -488,80 +509,86 @@ def smooth_lm(
             dev = module.self_attn.q_proj.weight.device
             logger.info(f"[smooth_lm] name: {name}")
             
-            logger.info("smooth qkv")
-            attn_ln = module.input_layernorm
-            qkv = [module.self_attn.q_proj, module.self_attn.k_proj, module.self_attn.v_proj]
-            sp_name = name + '.self_attn.q_proj'
-            logger.info(f"[smooth_lm] sp_name: {sp_name}")
-            logger.info("get_scale")
-            sm_scales = get_scale(qkv, scales[sp_name], alpha)
-            logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales,sm_scales.max(), sm_scales.min(), sm_scales.shape))
-            smooth_ln_fcs(attn_ln, qkv, sm_scales)
-
-            if module.self_attn.v_proj.weight.shape == module.self_attn.o_proj.weight.shape:
-                logging.info("smooth vo")
-                prev_op = module.self_attn.v_proj
-                layers = [module.self_attn.o_proj]
-                sp_name = name + '.self_attn.o_proj'
+            if attention_smooth:
+                logger.info("smooth qkv")
+                attn_ln = module.input_layernorm
+                qkv = [module.self_attn.q_proj, module.self_attn.k_proj, module.self_attn.v_proj]
+                sp_name = name + '.self_attn.q_proj'
                 logger.info(f"[smooth_lm] sp_name: {sp_name}")
                 logger.info("get_scale")
-                sm_scales = get_scale(layers[0], scales[sp_name], alpha)
+                sm_scales = get_scale(qkv, scales[sp_name], alpha)
                 logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales,sm_scales.max(), sm_scales.min(), sm_scales.shape))
-                scale_fc_fc(prev_op, layers[0], sm_scales)
-            
+                smooth_ln_fcs(attn_ln, qkv, sm_scales)
 
-            logging.info(f"smooth mlp.gate, up_proj/gate_proj in mlp.experts")
-            ffn_ln = module.post_attention_layernorm
-            fc1 = [module.mlp.gate] + [module.mlp.experts[i].gate_proj for i in range(expert_num)] + [module.mlp.experts[i].up_proj for i in range(expert_num)] + [module.mlp.shared_expert.gate_proj, module.mlp.shared_expert.up_proj]
-            sp_name = name + '.mlp.gate'
-            if use_eaquant_merge:
-                fc1_split = [module.mlp.gate]
-                fc1_split += [[module.mlp.experts[i].gate_proj, module.mlp.experts[i].up_proj] for i in range(expert_num)]
-                fc1_split += [[module.mlp.shared_expert.gate_proj, module.mlp.shared_expert.up_proj]]
-                sp_name_list = [sp_name]
-                sp_name_list += [name + f'.mlp.experts.{i}.up_proj' for i in range(expert_num)]
-                sp_name_list += [name + '.mlp.shared_expert.up_proj']
-                logger.info("use EAQuant merge_scale for PanguProMoE fc1 smooth scale")
-                sm_scales = _build_eaquant_fc1_smooth_scale(
-                    fc1_split=fc1_split,
-                    sp_name_list=sp_name_list,
-                    scales=scales,
-                    act_samples=act_samples,
-                    weight_scores=weight_scores,
-                    router_logits=router_logits,
-                    layer_gate_name=sp_name,
-                    expert_num=expert_num,
-                    select_expert_num=select_expert_num,
-                    share_expert_num=share_expert_num,
-                    fc1_scale_merge=fc1_scale_merge,
-                    alpha=alpha,
-                    logger=logger,
-                )
-                moe_fc1_smooth_scales[sp_name] = sm_scales.detach().cpu()
-            else:
-                logger.info(f"[smooth_lm] sp_name: {sp_name}")
-                logger.info(f"use prebuilt MoE fc1 smooth scale from {fc1_scale_merge}")
-                sm_scales = _get_moe_fc1_smooth_scale(moe_fc1_smooth_scales, sp_name, module.mlp.gate)
-                logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales,sm_scales.max(), sm_scales.min(), sm_scales.shape))
-            smooth_ln_fcs(ffn_ln, fc1, sm_scales)
-
-            for i in range(expert_num):
-                logging.info(f"smooth down_proj in mlp.experts.{i}")
-                prev_op = module.mlp.experts[i].up_proj
-                layers = [module.mlp.experts[i].down_proj]
-                sp_name = name + f'.mlp.experts.{i}.down_proj'
-                if sp_name in scales.keys():
+                if module.self_attn.v_proj.weight.shape == module.self_attn.o_proj.weight.shape:
+                    logging.info("smooth vo")
+                    prev_op = module.self_attn.v_proj
+                    layers = [module.self_attn.o_proj]
+                    sp_name = name + '.self_attn.o_proj'
                     logger.info(f"[smooth_lm] sp_name: {sp_name}")
-                    logger.info(f"get_moe_down_smooth_scale mode={moe_down_smooth_mode}")
-                    sm_scales = get_moe_down_smooth_scale(layers[0], scales, act_per_channel_scales, sp_name, dev, alpha, otsu_ratio, otsu_smooth_rate, mode=moe_down_smooth_mode)
+                    logger.info("get_scale")
+                    sm_scales = get_scale(layers[0], scales[sp_name], alpha)
                     logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales,sm_scales.max(), sm_scales.min(), sm_scales.shape))
                     scale_fc_fc(prev_op, layers[0], sm_scales)
+            
 
-            prev_op = module.mlp.shared_expert.up_proj
-            layers = [module.mlp.shared_expert.down_proj]
-            sp_name = name + f'.mlp.shared_expert.down_proj'
-            logger.info(f"[smooth_lm] sp_name: {sp_name}")
-            logger.info(f"get_moe_down_smooth_scale mode={moe_down_smooth_mode}")
-            sm_scales = get_moe_down_smooth_scale(layers[0], scales, act_per_channel_scales, sp_name, dev, alpha, otsu_ratio, otsu_smooth_rate, mode=moe_down_smooth_mode)
-            logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales,sm_scales.max(), sm_scales.min(), sm_scales.shape))
-            scale_fc_fc(prev_op, layers[0], sm_scales)
+            if fc1_scale_merge != "none":
+                logging.info(f"smooth mlp.gate, up_proj/gate_proj in mlp.experts")
+                ffn_ln = module.post_attention_layernorm
+                fc1 = [module.mlp.gate] + [module.mlp.experts[i].gate_proj for i in range(expert_num)] + [module.mlp.experts[i].up_proj for i in range(expert_num)] + [module.mlp.shared_expert.gate_proj, module.mlp.shared_expert.up_proj]
+                sp_name = name + '.mlp.gate'
+                if use_eaquant_merge:
+                    fc1_split = [module.mlp.gate]
+                    fc1_split += [[module.mlp.experts[i].gate_proj, module.mlp.experts[i].up_proj] for i in range(expert_num)]
+                    fc1_split += [[module.mlp.shared_expert.gate_proj, module.mlp.shared_expert.up_proj]]
+                    sp_name_list = [sp_name]
+                    sp_name_list += [name + f'.mlp.experts.{i}.up_proj' for i in range(expert_num)]
+                    sp_name_list += [name + '.mlp.shared_expert.up_proj']
+                    logger.info("use EAQuant merge_scale for PanguProMoE fc1 smooth scale")
+                    sm_scales = _build_eaquant_fc1_smooth_scale(
+                        fc1_split=fc1_split,
+                        sp_name_list=sp_name_list,
+                        scales=scales,
+                        act_samples=act_samples,
+                        weight_scores=weight_scores,
+                        router_logits=router_logits,
+                        layer_gate_name=sp_name,
+                        expert_num=expert_num,
+                        select_expert_num=select_expert_num,
+                        share_expert_num=share_expert_num,
+                        fc1_scale_merge=fc1_scale_merge,
+                        alpha=alpha,
+                        logger=logger,
+                    )
+                    moe_fc1_smooth_scales[sp_name] = sm_scales.detach().cpu()
+                elif fc1_scale_merge == "smoothquant":
+                    sm_scales = get_scale(fc1, scales[sp_name], alpha)
+                    moe_fc1_smooth_scales[sp_name] = sm_scales.detach().cpu()
+                else:
+                    logger.info(f"[smooth_lm] sp_name: {sp_name}")
+                    logger.info(f"use prebuilt MoE fc1 smooth scale from {fc1_scale_merge}")
+                    sm_scales = _get_moe_fc1_smooth_scale(moe_fc1_smooth_scales, sp_name, module.mlp.gate)
+                    logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales,sm_scales.max(), sm_scales.min(), sm_scales.shape))
+                smooth_ln_fcs(ffn_ln, fc1, sm_scales)
+
+            if moe_down_smooth_mode != "none":
+                for i in range(expert_num):
+                    logging.info(f"smooth down_proj in mlp.experts.{i}")
+                    prev_op = module.mlp.experts[i].up_proj
+                    layers = [module.mlp.experts[i].down_proj]
+                    sp_name = name + f'.mlp.experts.{i}.down_proj'
+                    if sp_name in scales.keys():
+                        logger.info(f"[smooth_lm] sp_name: {sp_name}")
+                        logger.info(f"get_moe_down_smooth_scale mode={moe_down_smooth_mode}")
+                        sm_scales = get_moe_down_smooth_scale(layers[0], scales, act_per_channel_scales, sp_name, dev, alpha, otsu_ratio, otsu_smooth_rate, mode=moe_down_smooth_mode)
+                        logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales,sm_scales.max(), sm_scales.min(), sm_scales.shape))
+                        scale_fc_fc(prev_op, layers[0], sm_scales)
+
+                prev_op = module.mlp.shared_expert.up_proj
+                layers = [module.mlp.shared_expert.down_proj]
+                sp_name = name + f'.mlp.shared_expert.down_proj'
+                logger.info(f"[smooth_lm] sp_name: {sp_name}")
+                logger.info(f"get_moe_down_smooth_scale mode={moe_down_smooth_mode}")
+                sm_scales = get_moe_down_smooth_scale(layers[0], scales, act_per_channel_scales, sp_name, dev, alpha, otsu_ratio, otsu_smooth_rate, mode=moe_down_smooth_mode)
+                logger.info("scale={},max={},min={},scale.shape: {}".format(sm_scales,sm_scales.max(), sm_scales.min(), sm_scales.shape))
+                scale_fc_fc(prev_op, layers[0], sm_scales)

@@ -23,6 +23,7 @@ class QuantLinear(nn.Module):
         self.fwd_kwargs = dict()
         self.fwd_func = F.linear
         self.register_buffer('weight',org_module.weight)
+        self.register_buffer("main_act_indices", None)
         if org_module.bias is not None:
             self.register_buffer('bias',org_module.bias)
         else:
@@ -42,17 +43,30 @@ class QuantLinear(nn.Module):
 
         self.disable_input_quant = disable_input_quant
         self.use_temporary_parameter = False
-        self.init_duquant_params = torch.tensor(0) if weight_quant_params['quant_method'] == 'duquant' else torch.tensor(1)
+        self.init_duquant_params = torch.tensor(not (rotate is True and weight_quant_params['quant_method'] == 'duquant'))
 
 
-    def forward(self, input: torch.Tensor):
-        if self.use_act_quant and not self.disable_input_quant:
-            input = self.act_quantizer(input)
+    def isolate_ose_activation(self, ose_indices):
+        if self.act_quantizer.act_group_size is not None:
+            raise ValueError("Gate/Up activation isolation requires ungrouped activation quantization")
+        is_main = torch.ones(self.in_features, dtype=torch.bool, device=ose_indices.device)
+        is_main[ose_indices] = False
+        self.main_act_indices = is_main.nonzero(as_tuple=True)[0]
+
+    def _quantize_input(self, x, quantize):
+        if self.main_act_indices is None:
+            return quantize(x)
+        main = quantize(x.index_select(-1, self.main_act_indices))
+        return main.new_zeros(x.shape).index_copy_(-1, self.main_act_indices, main)
+
+    def forward(self, input: torch.Tensor, *, input_quantized=False):
+        if self.use_act_quant and not self.disable_input_quant and not input_quantized:
+            input = self._quantize_input(input, self.act_quantizer)
         if self.use_temporary_parameter:
             weight = self.temp_weight
             bias = self.temp_bias
         elif self.use_weight_quant:
-            if not self.init_duquant_params:
+            if self.weight_quantizer.rotate is True and not self.init_duquant_params:
                 self.weight_quantizer.copy_duquant_params(self.act_quantizer)
                 self.init_duquant_params = torch.tensor(1)
             weight = self.weight_quantizer(self.weight, input)
@@ -69,6 +83,8 @@ class QuantLinear(nn.Module):
         self.use_act_quant = act_quant
 
     def copy_quantizers_duquant_params(self, proj):
+        if self.weight_quantizer.rotate is not True:
+            return
         assert proj.init_duquant_params
         self.init_duquant_params = torch.tensor(1)
         self.weight_quantizer.copy_duquant_params(proj.weight_quantizer)

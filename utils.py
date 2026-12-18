@@ -173,16 +173,25 @@ def convert_device(lm, model_name):
         lm.model = lm.model.to(used_device)
 
 
-from lm_eval import evaluator
-from datautils import get_loaders
+from datautils import data_cache_path, get_loaders, save_data_cache
+
+
+TASK_METRICS = {
+    "arc_challenge": "acc_norm",
+    "arc_easy": "acc_norm",
+    "boolq": "acc",
+    "openbookqa": "acc_norm",
+    "piqa": "acc_norm",
+    "winogrande": "acc",
+}
 
 
 @torch.no_grad()
 def evaluate(lm, args, logger):
     lm.seqlen = 2048 # use fixed seq_length for inference
-    args.seq_length = 2048 # use fixed seq_length for inference
 
-    results = {}
+    results = {"ppl": {}, "timing": {"ppl_seconds": {}}}
+    log_results = {}
     convert_device(lm, args.model_name)
 
     if args.eval_ppl:
@@ -192,9 +201,11 @@ def evaluate(lm, args, logger):
         if not test_datasets:
             test_datasets = ["wikitext2"]
         for dataset in test_datasets:
-            cache_testloader = f'{args.cache_dir}/testloader_{args.model_name}_{dataset}_{args.seq_length}_all.cache'
-            if os.path.exists(cache_testloader):
-                testloader = torch.load(cache_testloader)
+            cache_testloader = data_cache_path(
+                args.cache_dir, "testloader", args.model, dataset, lm.seqlen,
+            )
+            if cache_testloader.exists():
+                testloader = torch.load(cache_testloader, weights_only=False)
             else:
                 dataloader, testloader = get_loaders(
                     dataset,
@@ -202,7 +213,7 @@ def evaluate(lm, args, logger):
                     model=args.model,
                     seqlen=lm.seqlen,
                 )
-                torch.save(testloader, cache_testloader)
+                save_data_cache(testloader, cache_testloader)
             if "c4" in dataset:
                 testenc = testloader
             else:
@@ -240,107 +251,68 @@ def evaluate(lm, args, logger):
             logger.info(f'{dataset} : {ppl.item()}')
             logger.info(f'[timing] inference_seconds.{dataset}: {inference_seconds:.6f}')
             lm.model.config.use_cache = use_cache
-            results[dataset] = ppl.item()
-            results[f'{dataset}_inference_seconds'] = inference_seconds
+            log_results[dataset] = results["ppl"][dataset] = ppl.item()
+            log_results[f"{dataset}_inference_seconds"] = inference_seconds
+            results["timing"]["ppl_seconds"][dataset] = inference_seconds
 
+    task_specs = [task.strip() for task in args.tasks.split(",") if task.strip()]
+    if task_specs:
+        from lm_eval import evaluator
+        from lm_eval.tasks import ALL_TASKS
 
-
-    if args.tasks != "":
-        task_specs = [task.strip() for task in args.tasks.split(",") if task.strip()]
-        if not task_specs:
-            return results
-
-        task_string = ",".join(task_specs)
-        task_lm = lm
+        expected = set()
+        for spec in task_specs:
+            matches = evaluator.pattern_match([spec], ALL_TASKS)
+            if not matches:
+                raise ValueError(f"Unknown evaluation task or pattern: {spec}")
+            expected.update(matches)
+        task_string = ",".join(sorted(expected))
 
         _sync_cuda_for_timing()
         task_start = time.perf_counter()
         try:
-            t_results = evaluator.simple_evaluate(
-                task_lm,
-                tasks=task_string,
-                num_fewshot=args.num_fewshot,
-                limit=None,
+            task_results = evaluator.simple_evaluate(
+                lm, tasks=task_string, num_fewshot=args.num_fewshot, limit=None,
             )
         except Exception:
-            _sync_cuda_for_timing()
-            task_seconds = time.perf_counter() - task_start
-            logger.exception(f'tasks {task_string} failed after {task_seconds:.6f}s')
-            return results
+            logger.exception(f"tasks {task_string} failed")
+            raise
         _sync_cuda_for_timing()
         task_seconds = time.perf_counter() - task_start
-        logger.info(f'[timing] inference_seconds.task.all: {task_seconds:.6f}')
+        logger.info(f"[timing] inference_seconds.task.all: {task_seconds:.6f}")
+        results["timing"]["downstream_seconds"] = task_seconds
+
+        raw = task_results["results"]
+        scores = {}
+        for task in sorted(expected):
+            metrics = raw.get(task)
+            if not metrics:
+                raise ValueError(f"Evaluation returned no metrics for {task}")
+            # Keep other harness tasks available with a deterministic metric order.
+            metric = TASK_METRICS.get(task)
+            if metric is None:
+                metric = next((key for key in ("acc", "acc_norm") if key in metrics), None)
+                if metric is None:
+                    continue
+            if metric not in metrics:
+                raise ValueError(f"Evaluation for {task} is missing required metric {metric}")
+            scores[task] = {"metric": metric, "score": metrics[metric]}
 
         logger.info("original t_results")
-        logger.info(t_results)
-        del t_results['versions']
-        del t_results['config']
-
-        for key in t_results['results'].keys(): # piqa, winogrande
-            if 'acc_stderr' in t_results['results'][key]:
-                del t_results['results'][key]['acc_stderr']
-            if 'acc_norm_stderr' in t_results['results'][key]:
-                del t_results['results'][key]['acc_norm_stderr']
-                
-            if 'acc_norm' in t_results['results'][key]:
-                if t_results['results'][key]['acc'] > t_results['results'][key]['acc_norm']:
-                    del t_results['results'][key]['acc_norm']
-                else:
-                    del t_results['results'][key]['acc']
-        logger.info("clear t_results")
-        logger.info(t_results)
-        
-        logger.info("sorted t_results")
-        t_results = dict(sorted(t_results['results'].items()))
-        logger.info(t_results)
-
-        acc_sum = 0
-        acc_count = 0
-        for res in t_results.values():
-            if 'acc' in res:
-                acc = res['acc']
-            else:
-                acc = res['acc_norm']
-            acc_sum += acc
-            acc_count += 1
-        acc_avg = acc_sum / acc_count
-        t_results['acc_avg'] = acc_avg
-        t_results = dict(sorted(t_results.items()))
-
+        logger.info(raw)
+        downstream = {
+            "raw_results": raw,
+            "versions": task_results["versions"],
+            "num_fewshot": args.num_fewshot,
+            "scores": scores,
+        }
+        if scores:
+            downstream["acc_avg"] = sum(item["score"] for item in scores.values()) / len(scores)
+            log_results["acc_avg"] = downstream["acc_avg"]
+        results["downstream"] = downstream
+        log_results.update({task: {item["metric"]: item["score"]} for task, item in scores.items()})
         logger.info("final t_results")
-        logger.info(t_results)
-
-        results.update(t_results)
-        logger.info(results)
-        # pprint(results)
-        # for test of MMLU
-        if 'hendrycksTest' in args.tasks:
-            all_cors = []
-            all_cors_norm = []
-            subcat_cors = {subcat: [] for subcat_lists in subcategories.values() for subcat in subcat_lists}
-            cat_cors = {cat: [] for cat in categories}
-            cat_cors_norm = {cat: [] for cat in categories}
-            for key in t_results['results'].keys():
-                if not 'hendrycksTest' in key:
-                    continue
-                subject = key.split('-')[-1]
-                cors = t_results['results'][key]['acc']
-                cors_norm = t_results['results'][key]['acc_norm']
-                subcats = subcategories[subject]
-                for subcat in subcats:
-                    subcat_cors[subcat].append(cors)
-                    for key in categories.keys():
-                        if subcat in categories[key]:
-                            cat_cors[key].append(cors)
-                            cat_cors_norm[key].append(cors_norm)
-                    all_cors.append(cors)
-                    all_cors_norm.append(cors_norm)
-                    
-            for cat in cat_cors:
-                cat_acc = np.mean(cat_cors[cat])
-                logger.info("Average accuracy {:.4f} - {}".format(cat_acc, cat))
-            weighted_acc = np.mean(all_cors)
-            logger.info("Average accuracy: {:.4f}".format(weighted_acc))               
+        logger.info(log_results)
 
     return results
 
@@ -616,6 +588,11 @@ def get_smooth_activation_stats(
     collect_moe_act_p99=False,
     collect_act_scales=True,
     collect_act_per_channel_scales=True,
+    act_scale_suffixes=("q_proj", "o_proj", "up_proj", "down_proj", "mlp.gate", "block_sparse_moe.gate", "w2", "w3"),
+    channel_scale_suffixes=("q_proj", "o_proj", "up_proj", "down_proj", "mlp.gate", "block_sparse_moe.gate", "w2", "w3"),
+    collect_down_act_p99=False,
+    collect_down_act_second_moment=False,
+    collect_qwen_routed_second_moments=False,
 ):
     print("get_smooth_activation_stats")
     model.eval()
@@ -623,48 +600,52 @@ def get_smooth_activation_stats(
     act_sums = {}
     act_counts = {}
     act_p99s = {}
+    down_act_p99s = {}
+    down_sum_sq = {}
+    down_counts = {}
+    qwen_routed_sums = {}
+    qwen_shared_sums = {}
+    qwen_token_counts = {}
     act_scales = {}
     act_per_channel_max = {}
     act_per_channel_min = {}
 
-    def should_record_activation(name):
-        return any(
-            item in name
-            for item in [
-                "q_proj",
-                "o_proj",
-                "up_proj",
-                "down_proj",
-                "mlp.gate",
-                "block_sparse_moe.gate",
-                "w2",
-                "w3",
-            ]
+    def requested_stats(name):
+        record_max = collect_act_scales and name.endswith(act_scale_suffixes)
+        record_bounds = collect_act_per_channel_scales and name.endswith(channel_scale_suffixes)
+        record_moe = (collect_moe_act_mean or collect_moe_act_p99) and name.endswith(".mlp.gate")
+        is_expert_down = name.endswith(".down_proj") and (
+            ".mlp.experts." in name or ".mlp.shared_expert." in name
         )
-
-    def is_moe_gate(name):
-        return "mlp.gate" in name and "gate_proj" not in name
+        return (record_max, record_bounds, record_moe, is_expert_down and collect_down_act_p99,
+                is_expert_down and collect_down_act_second_moment)
 
     def stat_tensor(name, tensor):
         if tensor.numel() == 0:
             return
 
-        record_activation = should_record_activation(name)
-        record_moe_gate = is_moe_gate(name)
-        if not record_activation and not record_moe_gate:
-            return
+        record_max, record_bounds, record_moe_gate, record_down, record_down_moment = requested_stats(name)
 
         hidden_dim = tensor.shape[-1]
         tensor = tensor.view(-1, hidden_dim).detach()
 
-        if collect_act_scales and record_activation:
+        if record_down_moment:
+            sum_sq = tensor.float().square().sum(dim=0).cpu()
+            if name in down_sum_sq:
+                down_sum_sq[name] += sum_sq
+                down_counts[name] += tensor.shape[0]
+            else:
+                down_sum_sq[name] = sum_sq
+                down_counts[name] = tensor.shape[0]
+
+        if record_max:
             coming_max = torch.max(tensor.abs(), dim=0)[0].float().cpu()
             if name in act_scales:
                 act_scales[name] = torch.max(act_scales[name], coming_max)
             else:
                 act_scales[name] = coming_max
 
-        if collect_act_per_channel_scales and record_activation:
+        if record_bounds:
             tensor_float = tensor.float()
             coming_max = torch.max(tensor_float, dim=0)[0].cpu()
             if name in act_per_channel_max:
@@ -678,9 +659,9 @@ def get_smooth_activation_stats(
             else:
                 act_per_channel_min[name] = coming_min
 
-        if record_moe_gate and (collect_moe_act_mean or collect_moe_act_p99):
+        if record_moe_gate or record_down:
             tensor_abs = tensor.abs().float()
-            if collect_moe_act_mean:
+            if record_moe_gate and collect_moe_act_mean:
                 coming_sum = tensor_abs.sum(dim=0).cpu()
                 coming_count = tensor_abs.shape[0]
                 if name in act_sums:
@@ -689,25 +670,62 @@ def get_smooth_activation_stats(
                 else:
                     act_sums[name] = coming_sum
                     act_counts[name] = coming_count
-            if collect_moe_act_p99:
+            if record_down or collect_moe_act_p99:
+                per_module_p99 = down_act_p99s if record_down else act_p99s
                 coming_p99 = torch.quantile(tensor_abs, 0.99, dim=0).cpu()
-                if name in act_p99s:
-                    act_p99s[name] = torch.max(act_p99s[name], coming_p99)
+                if name in per_module_p99:
+                    per_module_p99[name] = torch.max(per_module_p99[name], coming_p99)
                 else:
-                    act_p99s[name] = coming_p99
+                    per_module_p99[name] = coming_p99
 
     def stat_input_hook(m, x, y, name):
         if isinstance(x, tuple):
             x = x[0]
         stat_tensor(name, x)
 
+    def stat_qwen_routed(_module, inputs, logits, name, top_k, normalize):
+        x = inputs[0].reshape(-1, inputs[0].shape[-1])
+        probabilities = F.softmax(logits, dim=-1, dtype=torch.float32)
+        weights, selected = torch.topk(probabilities, top_k, dim=-1)
+        if normalize:
+            weights /= weights.sum(dim=-1, keepdim=True)
+        weights_sq = weights.to(x.dtype).float().square()
+        dense_weights_sq = torch.zeros_like(probabilities).scatter_(1, selected, weights_sq)
+        sum_sq = dense_weights_sq.T @ x.float().square()
+        if name in qwen_routed_sums:
+            qwen_routed_sums[name].add_(sum_sq)
+            qwen_token_counts[name] += x.shape[0]
+        else:
+            qwen_routed_sums[name] = sum_sq
+            qwen_token_counts[name] = x.shape[0]
+
+    def stat_qwen_shared(_module, inputs, logits, name):
+        x_sq = inputs[0].reshape(-1, inputs[0].shape[-1]).float().square()
+        weights_sq = logits.sigmoid().float().square()
+        sum_sq = (weights_sq.T @ x_sq).squeeze(0)
+        if name in qwen_shared_sums:
+            qwen_shared_sums[name].add_(sum_sq)
+        else:
+            qwen_shared_sums[name] = sum_sq
+
     hooks = []
     for name, m in model.named_modules():
         if isinstance(m, nn.Linear):
-            if should_record_activation(name) or is_moe_gate(name):
+            if any(requested_stats(name)):
                 hooks.append(
                     m.register_forward_hook(
                         functools.partial(stat_input_hook, name=name)))
+
+    if collect_qwen_routed_second_moments:
+        for i, layer in enumerate(model.model.layers):
+            mlp = layer.mlp
+            name = f"model.layers.{i}.mlp.gate"
+            hooks.append(mlp.gate.register_forward_hook(functools.partial(
+                stat_qwen_routed, name=name, top_k=mlp.top_k, normalize=mlp.norm_topk_prob,
+            )))
+            hooks.append(mlp.shared_expert_gate.register_forward_hook(functools.partial(
+                stat_qwen_shared, name=name,
+            )))
 
     with torch.no_grad():
         for i in tqdm(range(num_samples)):
@@ -724,6 +742,21 @@ def get_smooth_activation_stats(
         }
     if collect_moe_act_p99:
         stats["moe_act_p99s"] = act_p99s
+    if collect_down_act_p99:
+        stats["down_act_p99s"] = down_act_p99s
+    if collect_down_act_second_moment:
+        stats["down_act_second_moments"] = {
+            name: sum_sq / down_counts[name] for name, sum_sq in down_sum_sq.items()
+        }
+    if collect_qwen_routed_second_moments:
+        stats["qwen_routed_second_moments"] = {
+            name: {
+                "routed": (qwen_routed_sums[name] / count).cpu(),
+                "shared": (qwen_shared_sums[name] / count).cpu(),
+                "tokens": count,
+            }
+            for name, count in qwen_token_counts.items()
+        }
     if collect_act_scales:
         stats["act_scales"] = act_scales
     if collect_act_per_channel_scales:

@@ -1,21 +1,26 @@
 import torch
 import torch.nn.functional as F
 import torch.nn as nn
+from time import perf_counter
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache, StaticCache
 from typing import List, Optional, Tuple, Union
 from quantize.int_linear import QuantLinear
+from quantize.down_ose import DownOSEProjection, iter_down_ose_experts, select_down_qerror_indices
+from quantize.ose_activation import SharedFC1Activation
+from quantize.ose_fake_quant import apply_fake_quant_qparams, fake_quant
+from quantize.ose_selection import compute_mse_qerror_score
 from quantize.int_matmul import QuantMatMul
 from quantize.du_norm import DuOlmoeRMSNorm
 from collections import OrderedDict
 
+import inspect
 import logging
 import math
 import sys
 
 from transformers.models.qwen2_moe.modeling_qwen2_moe import (
     Qwen2MoeConfig,
-    Qwen2MoeRotaryEmbedding,
     apply_rotary_pos_emb,
     repeat_kv,
 )
@@ -70,13 +75,10 @@ def _topk_outlier_input_channels(
     return torch.topk(scores, k=topk, largest=True, sorted=True).indices.to(torch.long)
 
 
-def _split_linear_outlier_columns(module: nn.Linear, topk: int, args=None, module_name=None):
-    outlier_idx = _topk_outlier_input_channels(
-        module,
-        topk,
-        args=args,
-        module_name=module_name,
-    )
+def _split_linear_outlier_columns(module: nn.Linear, topk: int, args=None, module_name=None, shared_indices=None):
+    outlier_idx = shared_indices
+    if outlier_idx is None:
+        outlier_idx = _topk_outlier_input_channels(module, topk, args=args, module_name=module_name)
     if outlier_idx.numel() == 0:
         return module, None, outlier_idx
 
@@ -147,31 +149,82 @@ def _normalize_weight_channel_group_size(value):
 def _resolve_moe_proj_quant_params(args, module_name: str, weight_quant_params: dict, act_quant_params: dict):
     weight_params = dict(weight_quant_params)
     act_params = dict(act_quant_params)
+    group = getattr(args, "moe_weight_channel_group_size", None)
+    if ".shared_expert." in module_name or module_name.startswith("shared_expert."):
+        group = getattr(args, "shared_expert_weight_channel_group_size", None)
+    if group is not None:
+        weight_params["weight_channel_group_size"] = group
     entry = _get_moe_quant_plan_entry(args, module_name)
     if entry is not None:
         weight_params["n_bits"] = int(entry["wbits"])
         act_params["n_bits"] = int(entry["abits"])
-        if "weight_group_size" in entry:
-            weight_params["group_size"] = _normalize_group_size(entry.get("weight_group_size"))
-        elif "w_group_size" in entry:
-            weight_params["group_size"] = _normalize_group_size(entry.get("w_group_size"))
-        if "weight_channel_group_size" in entry:
-            weight_params["weight_channel_group_size"] = _normalize_weight_channel_group_size(
-                entry.get("weight_channel_group_size")
-            )
-        elif "w_channel_group_size" in entry:
-            weight_params["weight_channel_group_size"] = _normalize_weight_channel_group_size(
-                entry.get("w_channel_group_size")
-            )
-        elif "output_channel_group_size" in entry:
-            weight_params["weight_channel_group_size"] = _normalize_weight_channel_group_size(
-                entry.get("output_channel_group_size")
-            )
-        if "act_group_size" in entry:
-            act_params["act_group_size"] = _normalize_group_size(entry.get("act_group_size"))
-        elif "a_group_size" in entry:
-            act_params["act_group_size"] = _normalize_group_size(entry.get("a_group_size"))
+        for params, target, keys, normalize in (
+            (weight_params, "group_size", ("weight_group_size", "w_group_size"), _normalize_group_size),
+            (weight_params, "weight_channel_group_size",
+             ("weight_channel_group_size", "w_channel_group_size", "output_channel_group_size"),
+             _normalize_weight_channel_group_size),
+            (act_params, "act_group_size", ("act_group_size", "a_group_size", "activation_group_size"),
+             _normalize_group_size),
+        ):
+            for key in keys:
+                if key in entry:
+                    params[target] = normalize(entry[key])
+                    break
     return weight_params, act_params, entry
+
+
+def prepare_qwen_down_qerror(mlp, layer_index, args, device):
+    for name, expert in iter_down_ose_experts(mlp):
+        name = f"model.layers.{layer_index}.mlp.{name}.down_proj"
+        weight_params, _, _ = _resolve_moe_proj_quant_params(
+            args, name, args.down_weight_quant_params, args.down_act_quant_params,
+        )
+        p99_indices = args.down_ose_indices[name]
+        indices = select_down_qerror_indices(
+            expert.down_proj, args.down_ose_second_moments[name], weight_params,
+            args.down_ose_topk, device, args.down_ose_smooth_scales.get(name),
+        )
+        args.down_ose_qerror_overlaps.append(torch.isin(indices, p99_indices).float().mean().item())
+        args.down_ose_indices[name] = indices
+
+
+@torch.no_grad()
+def prepare_qwen_shared_qerror(mlp, layer_index, args, device):
+    start = perf_counter()
+    prefix = f"model.layers.{layer_index}.mlp"
+    router_name = f"{prefix}.gate"
+    stats = args.moe_qerror_moments.pop(router_name)
+    routed_moment = stats["routed"].to(device)
+    shared_moment = stats["shared"].to(device)
+    if args.moe_fc1_mode == "act_p99":
+        scale_sq = args.moe_qerror_fc1_scales[router_name].to(device=device, dtype=torch.float32).square()
+        routed_moment = routed_moment / scale_sq
+        shared_moment = shared_moment / scale_sq
+
+    _, high_bits, _ = _resolve_outlier_quant_mode(args)
+    contributions = shared_moment.new_zeros((2, shared_moment.numel()))
+    for expert_index, (name, expert) in enumerate(iter_down_ose_experts(mlp)):
+        shared = name == "shared_expert"
+        moment = shared_moment if shared else routed_moment[expert_index]
+        for projection, weight_params, act_params in (
+            ("gate_proj", args.gate_weight_quant_params, args.gate_act_quant_params),
+            ("up_proj", args.up_weight_quant_params, args.up_act_quant_params),
+        ):
+            weight_params, _, _ = _resolve_moe_proj_quant_params(
+                args, f"{prefix}.{name}.{projection}", weight_params, act_params,
+            )
+            weight = getattr(expert, projection).weight.detach().to(device)
+            contributions[int(shared)].add_(compute_mse_qerror_score(weight, moment, weight_params, high_bits))
+            del weight
+
+    topk = min(args.moe_outlier_topk, shared_moment.numel())
+    indices = torch.argsort(contributions.sum(dim=0), descending=True, stable=True)[:topk].cpu()
+    raw_p99 = args.moe_qerror_p99[router_name]
+    p99_indices = torch.argsort(raw_p99, descending=True, stable=True)[:topk]
+    overlap = torch.isin(indices, p99_indices).float().mean().item()
+    routed_sum, shared_sum = contributions.sum(dim=1).cpu().tolist()
+    args.moe_qerror_layer_stats.append((overlap, routed_sum, shared_sum, perf_counter() - start))
+    return indices
 
 
 class MoeOutlierExpertBank(nn.Module):
@@ -183,6 +236,7 @@ class MoeOutlierExpertBank(nn.Module):
         self.quant_mode, self.weight_bits, self.act_bits = _resolve_outlier_quant_mode(args)
         self.symmetric = getattr(args, "symmetric", False)
         self.act_dynamic_method = getattr(args, "a_dynamic_method", "per_token")
+        self.shared_activation = getattr(args, "fc1_act_mode", "legacy") != "legacy"
         self.act_static_calibrated = False
         self.use_weight_quant = False
         self.use_act_quant = False
@@ -204,41 +258,12 @@ class MoeOutlierExpertBank(nn.Module):
         self.register_buffer("up_indices", torch.stack(up_indices, dim=0).long(), persistent=True)
 
     def _apply_fake_quant_qparams(self, x, n_bits, scale, zero=None, symmetric=False):
-        dtype = x.dtype
-        x_float = x.float()
-        if symmetric:
-            qmin = -(2 ** (n_bits - 1))
-            qmax = 2 ** (n_bits - 1) - 1
-            x_int = torch.round(x_float / scale).clamp(qmin, qmax)
-            return (x_int * scale).to(dtype)
-        qmin = 0
-        qmax = 2 ** n_bits - 1
-        x_int = (torch.round(x_float / scale) + zero).clamp(qmin, qmax)
-        return ((x_int - zero) * scale).to(dtype)
+        return apply_fake_quant_qparams(x, n_bits, scale, zero, symmetric)
 
     def _fake_quant(self, x, n_bits, dim, symmetric=False):
         if self.quant_mode == "fp16" or n_bits >= 16:
             return x
-        x_float = x.float()
-        if symmetric:
-            qmin = -(2 ** (n_bits - 1))
-            qmax = 2 ** (n_bits - 1) - 1
-            if dim is None:
-                scale = x_float.abs().amax().clamp(min=1e-5) / max(qmax, 1)
-            else:
-                scale = x_float.abs().amax(dim=dim, keepdim=True).clamp(min=1e-5) / max(qmax, 1)
-            return self._apply_fake_quant_qparams(x, n_bits, scale, symmetric=True)
-        qmin = 0
-        qmax = 2 ** n_bits - 1
-        if dim is None:
-            xmin = x_float.amin()
-            xmax = x_float.amax()
-        else:
-            xmin = x_float.amin(dim=dim, keepdim=True)
-            xmax = x_float.amax(dim=dim, keepdim=True)
-        scale = (xmax - xmin).clamp(min=1e-5) / max(qmax - qmin, 1)
-        zero = torch.round(qmin - xmin / scale).clamp(qmin, qmax)
-        return self._apply_fake_quant_qparams(x, n_bits, scale, zero, symmetric=False)
+        return fake_quant(x, n_bits, dim, symmetric)
 
     def _quantize_weight(self, weight):
         return self._fake_quant(weight, self.weight_bits, dim=1, symmetric=self.symmetric)
@@ -297,12 +322,16 @@ class MoeOutlierExpertBank(nn.Module):
         self.use_act_quant = act_quant
 
     @torch.no_grad()
-    def quantize_weight_inplace(self):
+    def quantize_weight_inplace(self, observe=None):
         self._finalize_static_input_quant()
         if self.quant_mode == "fp16" or self.weight_bits >= 16 or self.weight_quantized:
             return
-        self.gate_weight.copy_(self._quantize_weight(self.gate_weight))
-        self.up_weight.copy_(self._quantize_weight(self.up_weight))
+        for name, weight in (("gate_ose", self.gate_weight), ("up_ose", self.up_weight)):
+            quantized = self._quantize_weight(weight)
+            if observe is not None:
+                observe(name, weight, quantized)
+            weight.copy_(quantized)
+            del quantized
         self.weight_quantized = True
 
     def _slice_weight(self, tensor, expert_idx):
@@ -310,20 +339,23 @@ class MoeOutlierExpertBank(nn.Module):
         end = start + self.outlier_output_features
         return tensor[start:end]
 
-    def forward(self, expert_idx, x):
+    def forward(self, expert_idx, x, ose_input=None):
         if self.outlier_channels == 0:
             return None, None
         gate_weight = self._slice_weight(self.gate_weight, expert_idx)
         up_weight = self._slice_weight(self.up_weight, expert_idx)
-        gate_idx = self.gate_indices[expert_idx].to(x.device)
-        up_idx = self.up_indices[expert_idx].to(x.device)
-        gate_x = x.index_select(-1, gate_idx)
-        up_x = x.index_select(-1, up_idx)
+        if ose_input is None:
+            gate_idx = self.gate_indices[expert_idx].to(x.device)
+            up_idx = self.up_indices[expert_idx].to(x.device)
+            gate_x = x.index_select(-1, gate_idx)
+            up_x = x.index_select(-1, up_idx)
+        else:
+            gate_x = up_x = ose_input
 
         if self.use_weight_quant and not self.weight_quantized:
             gate_weight = self._quantize_weight(gate_weight)
             up_weight = self._quantize_weight(up_weight)
-        if self.use_act_quant:
+        if self.use_act_quant and not self.shared_activation and ose_input is None:
             gate_x = self._quantize_input(gate_x, "gate")
             up_x = self._quantize_input(up_x, "up")
 
@@ -345,8 +377,8 @@ class QuantQwen2MoeMLP(nn.Module):
         up_proj=None,
     ):
         super().__init__()
-        disable_gate_up_rotate = getattr(args, "disable_moe_gate_up_duquant_rotation", False)
-        gate_up_rotate = not disable_gate_up_rotate
+        gate_up_rotate = getattr(args, "moe_gate_up_rotation",
+                                 not getattr(args, "disable_moe_gate_up_duquant_rotation", False))
         gate_proj = gate_proj if gate_proj is not None else org_module.gate_proj
         up_proj = up_proj if up_proj is not None else org_module.up_proj
 
@@ -359,6 +391,9 @@ class QuantQwen2MoeMLP(nn.Module):
         up_weight_quant_params, up_act_quant_params, up_plan_entry = _resolve_moe_proj_quant_params(
             args, f"{module_name}.up_proj", args.up_weight_quant_params, args.up_act_quant_params
         )
+        if getattr(args, "fc1_act_mode", "legacy") != "legacy":
+            main_abits = args.fc1_act_bits or args.abits
+            gate_act_quant_params["n_bits"] = up_act_quant_params["n_bits"] = main_abits
         self.quant_plan_entries = {
             "gate_proj": gate_plan_entry,
             "up_proj": up_plan_entry,
@@ -372,12 +407,20 @@ class QuantQwen2MoeMLP(nn.Module):
             f"{module_name}.gate_proj",
             rotate=gate_up_rotate,
         )
-        self.down_proj = QuantLinear(
-            org_module.down_proj,
-            down_weight_quant_params,
-            down_act_quant_params,
-            f"{module_name}.down_proj",
-        )
+        down_name = f"{module_name}.down_proj"
+        if getattr(args, "down_ose_topk", 0) > 0:
+            self.down_proj = DownOSEProjection(
+                org_module.down_proj, args.down_ose_indices[down_name],
+                down_weight_quant_params, down_act_quant_params, down_name,
+            )
+        else:
+            self.down_proj = QuantLinear(
+                org_module.down_proj,
+                down_weight_quant_params,
+                down_act_quant_params,
+                down_name,
+                rotate=getattr(args, "moe_down_rotation", True),
+            )
         self.up_proj = QuantLinear(
             up_proj,
             up_weight_quant_params,
@@ -393,12 +436,15 @@ class QuantQwen2MoeMLP(nn.Module):
             return base
         return base + outlier.to(dtype=base.dtype)
 
-    def forward(self, x, gate_outlier=None, up_outlier=None):
-        gate = self.gate_proj(x)
+    def forward(self, x, gate_outlier=None, up_outlier=None, main_input=None):
+        main_quantized = main_input is not None
+        if main_quantized:
+            x = main_input
+        gate = self.gate_proj(x, input_quantized=main_quantized)
         if not self.init_duquant_params:
             self.init_duquant_params = torch.tensor(1)
             self.up_proj.copy_quantizers_duquant_params(self.gate_proj)
-        up = self.up_proj(x)
+        up = self.up_proj(x, input_quantized=main_quantized)
         gate = self._add_outlier(gate, gate_outlier)
         up = self._add_outlier(up, up_outlier)
         return self.down_proj(self.act_fn(gate) * up)
@@ -435,21 +481,21 @@ class QuantQwen2MoeAttention(nn.Module):
                 f"hidden_size must be divisible by num_heads (got hidden_size={self.hidden_size}, num_heads={self.num_heads})"
             )
 
-        self.q_proj = QuantLinear(org_module.q_proj, args.q_weight_quant_params, args.q_act_quant_params, "q_proj")
-        self.k_proj = QuantLinear(org_module.k_proj, args.k_weight_quant_params, args.k_act_quant_params, "k_proj")
-        self.v_proj = QuantLinear(org_module.v_proj, args.v_weight_quant_params, args.v_act_quant_params, "v_proj")
-        self.o_proj = QuantLinear(org_module.o_proj, args.o_weight_quant_params, args.o_act_quant_params, "o_proj")
+        attention_rotate = getattr(args, "attention_rotation", True)
+        self.q_proj = QuantLinear(org_module.q_proj, args.q_weight_quant_params, args.q_act_quant_params, "q_proj", rotate=attention_rotate)
+        self.k_proj = QuantLinear(org_module.k_proj, args.k_weight_quant_params, args.k_act_quant_params, "k_proj", rotate=attention_rotate)
+        self.v_proj = QuantLinear(org_module.v_proj, args.v_weight_quant_params, args.v_act_quant_params, "v_proj", rotate=attention_rotate)
+        self.o_proj = QuantLinear(org_module.o_proj, args.o_weight_quant_params, args.o_act_quant_params, "o_proj", rotate=attention_rotate)
         self.qkt_matmul = QuantMatMul(
-            args.q_quant_params, args.k_quant_params, "qkt_matmul", matmul_func=torch.matmul, rotate=None
+            args.q_quant_params, args.k_quant_params, "qkt_matmul", matmul_func=torch.matmul,
+            rotate=None if attention_rotate else False
         )
         self.pv_matmul = QuantMatMul(
-            args.p_quant_params, args.v_quant_params, "pv_matmul", matmul_func=torch.matmul, rotate=None
+            args.p_quant_params, args.v_quant_params, "pv_matmul", matmul_func=torch.matmul,
+            rotate=None if attention_rotate else False
         )
-        self.rotary_emb = Qwen2MoeRotaryEmbedding(
-            self.head_dim,
-            max_position_embeddings=self.max_position_embeddings,
-            base=self.rope_theta,
-        )
+        self.rotary_emb = org_module.rotary_emb
+        self.rope_uses_position_ids = "position_ids" in inspect.signature(self.rotary_emb.forward).parameters
 
         self.use_weight_quant = False
         self.use_act_quant = False
@@ -480,10 +526,17 @@ class QuantQwen2MoeAttention(nn.Module):
         key_states = key_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
         value_states = value_states.view(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
 
-        kv_seq_len = key_states.shape[-2]
-        if past_key_value is not None:
-            kv_seq_len += past_key_value.get_usable_length(kv_seq_len, self.layer_idx)
-        cos, sin = self.rotary_emb(value_states, seq_len=kv_seq_len)
+        past_key_value = kwargs.get("past_key_values", past_key_value)
+        position_embeddings = kwargs.get("position_embeddings")
+        if position_embeddings is not None:
+            cos, sin = position_embeddings
+        elif self.rope_uses_position_ids:
+            cos, sin = self.rotary_emb(value_states, position_ids)
+        else:
+            kv_seq_len = key_states.shape[-2]
+            if past_key_value is not None:
+                kv_seq_len += past_key_value.get_usable_length(kv_seq_len, self.layer_idx)
+            cos, sin = self.rotary_emb(value_states, seq_len=kv_seq_len)
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin, position_ids)
 
         query_states = self.qkt_matmul.quant_x1(query_states)
@@ -541,7 +594,11 @@ class QuantQwen2MoeSparseMoeBlock(nn.Module):
         self.num_experts = config.num_experts
         self.top_k = config.num_experts_per_tok
         self.norm_topk_prob = config.norm_topk_prob
-        self.gate = QuantLinear(org_module.gate, args.router_weight_quant_params, args.router_act_quant_params, "router")
+        router_rotate = getattr(args, "router_rotation", True)
+        self.gate = QuantLinear(
+            org_module.gate, args.router_weight_quant_params, args.router_act_quant_params, "router",
+            rotate=router_rotate,
+        )
         shared_expert_gate_weight_quant_params = dict(args.router_weight_quant_params)
         shared_expert_gate_weight_quant_params["dynamic_method"] = "per_channel_tensor"
         shared_expert_gate_weight_quant_params["router_top_k"] = None
@@ -550,8 +607,13 @@ class QuantQwen2MoeSparseMoeBlock(nn.Module):
             shared_expert_gate_weight_quant_params,
             args.router_act_quant_params,
             "shared_expert_gate",
+            rotate=router_rotate,
         )
         outlier_topk = min(int(getattr(args, "moe_outlier_topk", 0)), config.hidden_size)
+        isolate_activation = getattr(args, "moe_outlier_isolate_activation", False)
+        if isolate_activation and outlier_topk == config.hidden_size:
+            raise ValueError("Gate/Up activation isolation needs at least one main input column")
+        shared_indices = getattr(args, "moe_shared_qerror_indices", {}).get(layer_idx)
 
         experts = []
         gate_outlier_modules = []
@@ -575,12 +637,14 @@ class QuantQwen2MoeSparseMoeBlock(nn.Module):
                     outlier_topk,
                     args=args,
                     module_name=gate_module_name,
+                    shared_indices=shared_indices,
                 )
                 up_proj, up_outlier_proj, up_outlier_idx = _split_linear_outlier_columns(
                     org_expert.up_proj,
                     outlier_topk,
                     args=args,
                     module_name=up_module_name,
+                    shared_indices=shared_indices,
                 )
                 gate_outlier_modules.append(gate_outlier_proj)
                 up_outlier_modules.append(up_outlier_proj)
@@ -623,12 +687,14 @@ class QuantQwen2MoeSparseMoeBlock(nn.Module):
                 outlier_topk,
                 args=args,
                 module_name=shared_gate_module_name,
+                shared_indices=shared_indices,
             )
             shared_up_proj, shared_up_outlier_proj, shared_up_outlier_idx = _split_linear_outlier_columns(
                 org_module.shared_expert.up_proj,
                 outlier_topk,
                 args=args,
                 module_name=shared_up_module_name,
+                shared_indices=shared_indices,
             )
             shared_gate_outlier_modules.append(shared_gate_outlier_proj)
             shared_up_outlier_modules.append(shared_up_outlier_proj)
@@ -656,23 +722,51 @@ class QuantQwen2MoeSparseMoeBlock(nn.Module):
             if outlier_topk > 0
             else None
         )
+        self.fc1_activation = None
+        fc1_act_mode = getattr(args, "fc1_act_mode", "legacy")
+        if fc1_act_mode != "legacy":
+            self.fc1_activation = SharedFC1Activation(
+                fc1_act_mode, args.fc1_act_bits or args.abits, args.gate_act_quant_params,
+                shared_indices, config.hidden_size,
+            )
+        elif isolate_activation:
+            for modules, bank in ((self.experts, self.outlier_expert),
+                                  ((self.shared_expert,), self.shared_outlier_expert)):
+                for expert, gate_idx, up_idx in zip(modules, bank.gate_indices, bank.up_indices):
+                    expert.gate_proj.isolate_ose_activation(gate_idx)
+                    expert.up_proj.isolate_ose_activation(up_idx)
 
-    def forward_expert(self, expert_idx, current_state):
+    def _fc1_expert_inputs(self, expert, x, prepared, tensor_qparams):
+        if prepared is not None:
+            return prepared
+        if self.fc1_activation is not None and expert.gate_proj.use_act_quant:
+            if self.fc1_activation.mode == "dynamic_tensor" and tensor_qparams is None:
+                raise ValueError("Dynamic PT expert replay requires pre-routing quantization parameters")
+            return self.fc1_activation(x, tensor_qparams)
+        return None, None
+
+    def forward_expert(self, expert_idx, current_state, prepared=None, tensor_qparams=None):
+        expert = self.experts[expert_idx]
         if self.outlier_expert is None:
-            return self.experts[expert_idx](current_state)
-        gate_outlier, up_outlier = self.outlier_expert(expert_idx, current_state)
-        return self.experts[expert_idx](current_state, gate_outlier=gate_outlier, up_outlier=up_outlier)
+            return expert(current_state)
+        main, ose = self._fc1_expert_inputs(expert, current_state, prepared, tensor_qparams)
+        gate_outlier, up_outlier = self.outlier_expert(expert_idx, current_state, ose_input=ose)
+        return expert(current_state, gate_outlier=gate_outlier, up_outlier=up_outlier, main_input=main)
 
-    def forward_shared_expert(self, hidden_states):
+    def forward_shared_expert(self, hidden_states, prepared=None, tensor_qparams=None):
         if self.shared_outlier_expert is None:
             return self.shared_expert(hidden_states)
-        gate_outlier, up_outlier = self.shared_outlier_expert(0, hidden_states)
-        return self.shared_expert(hidden_states, gate_outlier=gate_outlier, up_outlier=up_outlier)
+        main, ose = self._fc1_expert_inputs(self.shared_expert, hidden_states, prepared, tensor_qparams)
+        gate_outlier, up_outlier = self.shared_outlier_expert(0, hidden_states, ose_input=ose)
+        return self.shared_expert(hidden_states, gate_outlier=gate_outlier, up_outlier=up_outlier, main_input=main)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         batch_size, sequence_length, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
         router_logits = self.gate(hidden_states)
+        fc1_inputs = None
+        if self.fc1_activation is not None and self.experts[0].gate_proj.use_act_quant:
+            fc1_inputs = self.fc1_activation(hidden_states)
 
         routing_weights = F.softmax(router_logits, dim=1, dtype=torch.float)
         routing_weights, selected_experts = torch.topk(routing_weights, self.top_k, dim=-1)
@@ -690,11 +784,12 @@ class QuantQwen2MoeSparseMoeBlock(nn.Module):
             idx, top_x = torch.where(expert_mask[expert_idx])
             if len(top_x) == 0:
                 continue
-            current_state = hidden_states[None, top_x].reshape(-1, hidden_dim)
-            current_hidden_states = self.forward_expert(expert_idx, current_state) * routing_weights[top_x, idx, None]
+            prepared = None if fc1_inputs is None else tuple(branch.index_select(0, top_x) for branch in fc1_inputs)
+            current_state = hidden_states[None, top_x].reshape(-1, hidden_dim) if prepared is None else prepared[0]
+            current_hidden_states = self.forward_expert(expert_idx, current_state, prepared) * routing_weights[top_x, idx, None]
             final_hidden_states.index_add_(0, top_x, current_hidden_states.to(hidden_states.dtype))
 
-        shared_expert_output = self.forward_shared_expert(hidden_states)
+        shared_expert_output = self.forward_shared_expert(hidden_states, fc1_inputs)
         shared_expert_output = F.sigmoid(self.shared_expert_gate(hidden_states)) * shared_expert_output
         final_hidden_states = final_hidden_states + shared_expert_output
 
